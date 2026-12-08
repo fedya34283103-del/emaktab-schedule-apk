@@ -48,5 +48,5 @@ dependencies {
     implementation("androidx.compose.material:material-icons-extended")
     implementation("androidx.compose.ui:ui-tooling-preview")
     implementation("org.json:json:20240303")
+    implementation("com.google.android.gms:play-services-mlkit-text-recognition:19.0.1")
 }
-
