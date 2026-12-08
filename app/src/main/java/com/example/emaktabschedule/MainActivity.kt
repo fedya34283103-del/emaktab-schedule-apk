@@ -16,6 +16,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -33,6 +34,7 @@ import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ExitToApp
 import androidx.compose.material.icons.filled.ImageSearch
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.TableView
@@ -78,7 +80,9 @@ data class ScheduleEntry(
     val className: String,
     val subject: String,
     val teacher: String,
-    val room: String = ""
+    val room: String = "",
+    val isSplitGroup: Boolean = false,
+    val groupName: String = ""
 )
 
 data class PeriodTime(
@@ -249,6 +253,7 @@ fun EMaktabScheduleApp() {
     var searchQuery by remember { mutableStateOf("") }
 
     var showAddClassDialog by remember { mutableStateOf(false) }
+    var showEditClassDialog by remember { mutableStateOf(false) }
     var showEntryDialog by remember { mutableStateOf(false) }
     var editingEntry by remember { mutableStateOf<ScheduleEntry?>(null) }
     var dialogDay by remember { mutableStateOf(BASE_DAYS.first()) }
@@ -261,10 +266,8 @@ fun EMaktabScheduleApp() {
     var showBackupDialog by remember { mutableStateOf(false) }
     var showExcelExportDialog by remember { mutableStateOf(false) }
 
-    // 1. Расмдан керакли жойни танлаш ва таҳрирлаш учун ҳолатлар
     var cropBitmap by remember { mutableStateOf<Bitmap?>(null) }
     var showCropAndEditDialog by remember { mutableStateOf(false) }
-    var initialOcrText by remember { mutableStateOf("") }
 
     fun saveEntries(updated: List<ScheduleEntry>) {
         entries = updated
@@ -319,14 +322,24 @@ fun EMaktabScheduleApp() {
         return list.find { it.period == period } ?: defaults.first { it.period == period }
     }
 
+    // 2. Бўлинадиган фанларни (1-гуруҳ / 2-гуруҳ) тўғри ҳисобга олувчи конфликт текшируви
     fun getConflictReasons(entry: ScheduleEntry): List<String> {
         val sameSlot = entries.filter {
             it.shift == entry.shift && it.day == entry.day && it.period == entry.period && it.id != entry.id
         }
         val reasons = mutableListOf<String>()
-        if (sameSlot.any { it.className.equals(entry.className, ignoreCase = true) }) {
+
+        val classClashes = sameSlot.filter { it.className.equals(entry.className, ignoreCase = true) }
+        val isValidSplitPair = entry.isSplitGroup &&
+            classClashes.isNotEmpty() &&
+            classClashes.all { other ->
+                other.isSplitGroup &&
+                    !other.groupName.trim().equals(entry.groupName.trim(), ignoreCase = true)
+            }
+        if (classClashes.isNotEmpty() && !isValidSplitPair) {
             reasons.add("${entry.className} (${entry.day}, ${entry.period}-soat)")
         }
+
         if (entry.teacher.isNotBlank() &&
             entry.teacher != "Ko'rsatilmagan" &&
             entry.teacher != "Кўрсатилмаган" &&
@@ -362,7 +375,8 @@ fun EMaktabScheduleApp() {
                     existing.day == candidate.day &&
                     existing.period == candidate.period &&
                     existing.className.equals(candidate.className, true) &&
-                    existing.subject.equals(candidate.subject, true)
+                    existing.subject.equals(candidate.subject, true) &&
+                    existing.groupName.equals(candidate.groupName, true)
             }
         }
         val finalToAdd = if (filteredNew.isNotEmpty()) filteredNew else parsed
@@ -377,7 +391,6 @@ fun EMaktabScheduleApp() {
         return mergeImportedEntries(parsed, newTimes, shift)
     }
 
-    // Расми танланганда Crop + Таҳрирлаш ойнасини очади
     val pickImageForCropLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.GetContent()
     ) { uri: Uri? ->
@@ -386,7 +399,6 @@ fun EMaktabScheduleApp() {
                 val bmp = context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) }
                 if (bmp != null) {
                     cropBitmap = bmp
-                    initialOcrText = ""
                     showCropAndEditDialog = true
                 } else {
                     Toast.makeText(context, tr("Rasmni ochib bo'lmadi"), Toast.LENGTH_SHORT).show()
@@ -418,7 +430,6 @@ fun EMaktabScheduleApp() {
         return
     }
 
-    // 3. Excel (.xls) файл экспорт функцияси
     fun exportToExcelFile(onlySelectedClass: Boolean) {
         val listToExport = if (onlySelectedClass) {
             entries.filter { it.shift == selectedShift && it.className.equals(selectedClass, true) }
@@ -457,12 +468,10 @@ fun EMaktabScheduleApp() {
                 val headers = listOf(
                     tr("Smena"), tr("Kun"), tr("Dars soati"), tr("Boshlanish"),
                     tr("Tugash"), tr("Tanaffus"), tr("Sinf"), tr("Fan"),
-                    tr("O'qituvchi"), tr("Xona")
+                    tr("Guruh"), tr("O'qituvchi"), tr("Xona")
                 )
                 append("<Row>")
-                headers.forEach { h ->
-                    append("<Cell><Data ss:Type=\"String\">${escapeXml(h)}</Data></Cell>")
-                }
+                headers.forEach { h -> append("<Cell><Data ss:Type=\"String\">${escapeXml(h)}</Data></Cell>") }
                 append("</Row>\n")
 
                 sorted.forEach { item ->
@@ -476,13 +485,12 @@ fun EMaktabScheduleApp() {
                         "${pTime.breakMinutes} ${tr("daq")}",
                         tr(item.className),
                         tr(item.subject),
+                        tr(if (item.isSplitGroup) item.groupName.ifBlank { "Bo'linma" } else "To'liq sinf"),
                         tr(item.teacher),
                         tr(item.room)
                     )
                     append("<Row>")
-                    rowVals.forEach { v ->
-                        append("<Cell><Data ss:Type=\"String\">${escapeXml(v)}</Data></Cell>")
-                    }
+                    rowVals.forEach { v -> append("<Cell><Data ss:Type=\"String\">${escapeXml(v)}</Data></Cell>") }
                     append("</Row>\n")
                 }
 
@@ -516,6 +524,7 @@ fun EMaktabScheduleApp() {
             item.teacher.contains(searchQuery.trim(), ignoreCase = true) ||
             item.subject.contains(searchQuery.trim(), ignoreCase = true) ||
             item.room.contains(searchQuery.trim(), ignoreCase = true) ||
+            item.groupName.contains(searchQuery.trim(), ignoreCase = true) ||
             tr(item.className).contains(searchQuery.trim(), ignoreCase = true) ||
             tr(item.teacher).contains(searchQuery.trim(), ignoreCase = true) ||
             tr(item.subject).contains(searchQuery.trim(), ignoreCase = true)
@@ -552,7 +561,6 @@ fun EMaktabScheduleApp() {
                         Spacer(modifier = Modifier.width(2.dp))
                         Text(if (isCyrillic) "LOT" else "КИР", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 11.sp)
                     }
-                    // 1. Расмдан керакли жойни танлаш ва таҳрирлаш
                     IconButton(onClick = { pickImageForCropLauncher.launch("image/*") }) {
                         Icon(Icons.Default.ImageSearch, contentDescription = tr("Rasmdan qirqib import"))
                     }
@@ -565,7 +573,6 @@ fun EMaktabScheduleApp() {
                     IconButton(onClick = { showBellDialog = true }) {
                         Icon(Icons.Default.Schedule, contentDescription = tr("Dars vaqtlari"))
                     }
-                    // 3. Excel экспорт бўлими
                     IconButton(onClick = { showExcelExportDialog = true }) {
                         Icon(Icons.Default.TableView, contentDescription = tr("Excel eksport"))
                     }
@@ -640,6 +647,7 @@ fun EMaktabScheduleApp() {
                 }
             }
 
+            // 1. Smena + Sinf
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -673,6 +681,7 @@ fun EMaktabScheduleApp() {
 
             Spacer(modifier = Modifier.height(6.dp))
 
+            // 1. Sinf tanlash bo'limida Qo'shish, Tahrirlash va O'chirish
             Card(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(14.dp),
@@ -686,13 +695,37 @@ fun EMaktabScheduleApp() {
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(tr("Sinf tanlash"), fontWeight = FontWeight.Bold, fontSize = 15.sp, color = Color(0xFF0F172A))
-                        TextButton(
-                            onClick = { showAddClassDialog = true },
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
-                        ) {
-                            Icon(Icons.Default.Add, contentDescription = null, tint = Color(0xFF15803D), modifier = Modifier.size(18.dp))
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text(tr("Sinf qo'shish"), color = Color(0xFF15803D), fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            IconButton(
+                                onClick = { showAddClassDialog = true },
+                                modifier = Modifier.size(32.dp)
+                            ) {
+                                Icon(Icons.Default.Add, contentDescription = tr("Sinf qo'shish"), tint = Color(0xFF15803D), modifier = Modifier.size(20.dp))
+                            }
+                            IconButton(
+                                onClick = {
+                                    if (selectedClass.isNotBlank()) showEditClassDialog = true
+                                },
+                                modifier = Modifier.size(32.dp)
+                            ) {
+                                Icon(Icons.Default.Edit, contentDescription = tr("Sinfni tahrirlash"), tint = Color(0xFF1D4ED8), modifier = Modifier.size(19.dp))
+                            }
+                            IconButton(
+                                onClick = {
+                                    if (classesList.size > 1) {
+                                        val removed = selectedClass
+                                        val updated = classesList.filterNot { it.equals(removed, ignoreCase = true) }
+                                        saveClasses(updated)
+                                        saveEntries(entries.filterNot { it.className.equals(removed, ignoreCase = true) })
+                                        Toast.makeText(context, tr("$removed sinf o'chirildi"), Toast.LENGTH_SHORT).show()
+                                    } else {
+                                        Toast.makeText(context, tr("Kamida 1 ta sinf qolishi kerak"), Toast.LENGTH_SHORT).show()
+                                    }
+                                },
+                                modifier = Modifier.size(32.dp)
+                            ) {
+                                Icon(Icons.Default.Delete, contentDescription = tr("Sinfni o'chirish"), tint = Color(0xFFDC2626), modifier = Modifier.size(19.dp))
+                            }
                         }
                     }
 
@@ -792,7 +825,6 @@ fun EMaktabScheduleApp() {
 
             Spacer(modifier = Modifier.height(8.dp))
 
-            // 2. Ҳар бир бўлимда Қўшиш, Таҳрирлаш ва Ўчириш мавжуд
             when (selectedTab) {
                 0 -> {
                     LazyColumn(
@@ -821,9 +853,7 @@ fun EMaktabScheduleApp() {
                                             color = Color(0xFF1E3A8A)
                                         )
                                         TextButton(
-                                            onClick = {
-                                                openAddEntry(day, (dayLessons.maxOfOrNull { it.period } ?: 0) + 1)
-                                            },
+                                            onClick = { openAddEntry(day, (dayLessons.maxOfOrNull { it.period } ?: 0) + 1) },
                                             contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
                                         ) {
                                             Text(tr("+ Qo'shish"), color = Color(0xFF15803D), fontWeight = FontWeight.Bold)
@@ -870,7 +900,13 @@ fun EMaktabScheduleApp() {
 
                                                 Column(modifier = Modifier.weight(1f)) {
                                                     Row(verticalAlignment = Alignment.CenterVertically) {
-                                                        Text(tr(lesson.subject), fontWeight = FontWeight.Bold, fontSize = 15.sp, color = Color(0xFF0F172A))
+                                                        Text(
+                                                            text = tr(lesson.subject) +
+                                                                if (lesson.isSplitGroup && lesson.groupName.isNotBlank()) tr(" [${lesson.groupName}]") else "",
+                                                            fontWeight = FontWeight.Bold,
+                                                            fontSize = 15.sp,
+                                                            color = Color(0xFF0F172A)
+                                                        )
                                                         if (conflict) {
                                                             Spacer(modifier = Modifier.width(4.dp))
                                                             Icon(Icons.Default.Warning, contentDescription = null, tint = Color(0xFFDC2626), modifier = Modifier.size(16.dp))
@@ -900,7 +936,7 @@ fun EMaktabScheduleApp() {
                 }
 
                 1 -> {
-                    HorizontalScheduleMatrix(
+                    ZoomableScheduleMatrix(
                         selectedClass = tr(selectedClass),
                         selectedShift = selectedShift,
                         lessons = classWeeklyEntries,
@@ -943,24 +979,20 @@ fun EMaktabScheduleApp() {
                                             Text(tr(teacherName), fontWeight = FontWeight.Bold, fontSize = 15.sp, color = Color(0xFF0F172A))
                                             Row(verticalAlignment = Alignment.CenterVertically) {
                                                 Text(tr("${list.size} soat"), fontWeight = FontWeight.Bold, fontSize = 13.sp, color = Color(0xFF15803D))
-                                                Spacer(modifier = Modifier.width(6.dp))
-                                                TextButton(
-                                                    onClick = { openAddEntry(selectedDay, 1) },
-                                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
-                                                ) { Text(tr("+"), fontWeight = FontWeight.Bold) }
+                                                TextButton(onClick = { openAddEntry(selectedDay, 1) }, contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)) {
+                                                    Text(tr("+"), fontWeight = FontWeight.Bold)
+                                                }
                                             }
                                         }
                                         Spacer(modifier = Modifier.height(6.dp))
                                         list.sortedBy { it.period }.forEach { item ->
                                             val t = getTimeForPeriod(item.shift, item.period)
                                             val itemConflict = hasConflict(item)
-                                            Row(
-                                                modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp),
-                                                verticalAlignment = Alignment.CenterVertically
-                                            ) {
+                                            Row(modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp), verticalAlignment = Alignment.CenterVertically) {
                                                 Text(
                                                     text = tr("• ${item.period}-soat (${t.startTime}–${t.endTime}): ${item.className} — ${item.subject}") +
-                                                        if (item.room.isNotBlank()) tr(" [${item.room}]") else "",
+                                                        if (item.isSplitGroup && item.groupName.isNotBlank()) tr(" [${item.groupName}]") else "" +
+                                                        if (item.room.isNotBlank()) tr(" • ${item.room}") else "",
                                                     fontSize = 13.sp,
                                                     fontWeight = if (itemConflict) FontWeight.Bold else FontWeight.Normal,
                                                     color = if (itemConflict) Color(0xFFDC2626) else Color(0xFF334155),
@@ -1011,21 +1043,18 @@ fun EMaktabScheduleApp() {
                                             Text(tr(subjectName), fontWeight = FontWeight.Bold, fontSize = 15.sp, color = Color(0xFF1E3A8A))
                                             Row(verticalAlignment = Alignment.CenterVertically) {
                                                 Text(tr("${list.size} ta dars"), fontWeight = FontWeight.Bold, fontSize = 13.sp, color = Color(0xFF1D4ED8))
-                                                TextButton(
-                                                    onClick = { openAddEntry(selectedDay, 1) },
-                                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
-                                                ) { Text(tr("+"), fontWeight = FontWeight.Bold) }
+                                                TextButton(onClick = { openAddEntry(selectedDay, 1) }, contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)) {
+                                                    Text(tr("+"), fontWeight = FontWeight.Bold)
+                                                }
                                             }
                                         }
                                         Spacer(modifier = Modifier.height(6.dp))
                                         list.sortedBy { it.period }.forEach { item ->
                                             val t = getTimeForPeriod(item.shift, item.period)
-                                            Row(
-                                                modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp),
-                                                verticalAlignment = Alignment.CenterVertically
-                                            ) {
+                                            Row(modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp), verticalAlignment = Alignment.CenterVertically) {
                                                 Text(
                                                     text = tr("• ${item.className} • ${item.period}-soat (${t.startTime}–${t.endTime}) • ${item.teacher}") +
+                                                        if (item.isSplitGroup && item.groupName.isNotBlank()) tr(" [${item.groupName}]") else "" +
                                                         if (item.room.isNotBlank()) tr(" • ${item.room}") else "",
                                                     fontSize = 13.sp,
                                                     color = Color(0xFF334155),
@@ -1075,22 +1104,20 @@ fun EMaktabScheduleApp() {
                                             color = Color(0xFF15803D),
                                             modifier = Modifier.weight(1f)
                                         )
-                                        TextButton(
-                                            onClick = { openAddEntry(selectedDay, period) },
-                                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
-                                        ) { Text(tr("+ Qo'shish"), fontWeight = FontWeight.Bold) }
+                                        TextButton(onClick = { openAddEntry(selectedDay, period) }, contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)) {
+                                            Text(tr("+ Qo'shish"), fontWeight = FontWeight.Bold)
+                                        }
                                     }
                                     Spacer(modifier = Modifier.height(4.dp))
                                     if (list.isEmpty()) {
                                         Text(tr("Dars yo'q"), fontSize = 13.sp, color = Color(0xFF64748B))
                                     } else {
                                         list.forEach { item ->
-                                            Row(
-                                                modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp),
-                                                verticalAlignment = Alignment.CenterVertically
-                                            ) {
+                                            Row(modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp), verticalAlignment = Alignment.CenterVertically) {
                                                 Text(
-                                                    text = tr("• ${item.className}: ${item.subject} (${item.teacher})") +
+                                                    text = tr("• ${item.className}: ${item.subject}") +
+                                                        if (item.isSplitGroup && item.groupName.isNotBlank()) tr(" [${item.groupName}]") else "" +
+                                                        tr(" (${item.teacher})") +
                                                         if (item.room.isNotBlank()) tr(" • ${item.room}") else "",
                                                     fontSize = 13.sp,
                                                     color = Color(0xFF0F172A),
@@ -1114,12 +1141,48 @@ fun EMaktabScheduleApp() {
         }
     }
 
-    // 1. Расмдан керакли жойни танлаш ва матнни таҳрирлаб импорт қилиш диалоги
+    if (showEditClassDialog) {
+        var editedName by remember(selectedClass) { mutableStateOf(selectedClass) }
+        AlertDialog(
+            onDismissRequest = { showEditClassDialog = false },
+            title = { Text(tr("Sinfni tahrirlash")) },
+            text = {
+                OutlinedTextField(
+                    value = editedName,
+                    onValueChange = { editedName = it },
+                    label = { Text(tr("Yangi sinf nomi")) },
+                    singleLine = true
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val trimmed = editedName.trim()
+                        if (trimmed.isNotEmpty() && !trimmed.equals(selectedClass, true)) {
+                            val oldName = selectedClass
+                            val updatedClasses = classesList.map {
+                                if (it.equals(oldName, ignoreCase = true)) trimmed else it
+                            }
+                            saveClasses(updatedClasses)
+                            saveEntries(
+                                entries.map {
+                                    if (it.className.equals(oldName, ignoreCase = true)) it.copy(className = trimmed) else it
+                                }
+                            )
+                            selectedClass = trimmed
+                        }
+                        showEditClassDialog = false
+                    }
+                ) { Text(tr("Saqlash")) }
+            },
+            dismissButton = { TextButton(onClick = { showEditClassDialog = false }) { Text(tr("Bekor qilish")) } }
+        )
+    }
+
     if (showCropAndEditDialog && cropBitmap != null) {
         CropAndEditOcrDialog(
             isCyrillic = isCyrillic,
             bitmap = cropBitmap!!,
-            initialText = initialOcrText,
             defaultClass = selectedClass,
             defaultShift = selectedShift,
             onDismiss = {
@@ -1135,7 +1198,6 @@ fun EMaktabScheduleApp() {
         )
     }
 
-    // 3. Excel экспорт бўлими диалоги
     if (showExcelExportDialog) {
         ExcelExportDialog(
             isCyrillic = isCyrillic,
@@ -1329,11 +1391,218 @@ fun EMaktabScheduleApp() {
     }
 }
 
+// 3. Зум (катталаштириш ва кичрайтириш) қўшилган Умумий жадвал
+@Composable
+private fun ZoomableScheduleMatrix(
+    selectedClass: String,
+    selectedShift: Int,
+    lessons: List<ScheduleEntry>,
+    isCyrillic: Boolean,
+    getPeriodTime: (Int) -> PeriodTime,
+    hasConflict: (ScheduleEntry) -> Boolean,
+    onAddCell: (day: String, period: Int) -> Unit,
+    onEditLesson: (ScheduleEntry) -> Unit,
+    onDeleteLesson: (Long) -> Unit
+) {
+    fun tr(s: String) = formatScript(s, isCyrillic)
+    var zoomScale by remember { mutableFloatStateOf(1.0f) }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(bottom = 72.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = tr("$selectedClass ($selectedShift-smena) — Umumiy"),
+                fontWeight = FontWeight.Bold,
+                fontSize = 13.sp,
+                color = Color(0xFF1E3A8A),
+                modifier = Modifier.weight(1f)
+            )
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                IconButton(
+                    onClick = { zoomScale = (zoomScale - 0.15f).coerceIn(0.65f, 1.85f) },
+                    modifier = Modifier.size(30.dp)
+                ) {
+                    Icon(Icons.Default.Remove, contentDescription = tr("Kichraytirish"), modifier = Modifier.size(18.dp))
+                }
+                TextButton(
+                    onClick = { zoomScale = 1.0f },
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
+                ) {
+                    Text("${(zoomScale * 100).roundToInt()}%", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                }
+                IconButton(
+                    onClick = { zoomScale = (zoomScale + 0.15f).coerceIn(0.65f, 1.85f) },
+                    modifier = Modifier.size(30.dp)
+                ) {
+                    Icon(Icons.Default.Add, contentDescription = tr("Kattalashtirish"), modifier = Modifier.size(18.dp))
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(4.dp))
+
+        val colWidth = (164f * zoomScale).coerceIn(115f, 290f).dp
+        val timeColWidth = (96f * zoomScale).coerceIn(70f, 160f).dp
+        val cellHeight = (114f * zoomScale).coerceIn(84f, 195f).dp
+        val headerHeight = (46f * zoomScale).coerceIn(36f, 76f).dp
+
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .pointerInput(Unit) {
+                    detectTransformGestures { _, _, zoom, _ ->
+                        zoomScale = (zoomScale * zoom).coerceIn(0.65f, 1.85f)
+                    }
+                }
+                .verticalScroll(rememberScrollState())
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Box(
+                        modifier = Modifier
+                            .width(timeColWidth)
+                            .height(headerHeight)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(Color(0xFF1D4ED8)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(tr("Soat / Vaqt"), color = Color.White, fontWeight = FontWeight.Bold, fontSize = (12f * zoomScale).coerceIn(10f, 18f).sp)
+                    }
+
+                    PERIODS.forEach { period ->
+                        val t = getPeriodTime(period)
+                        val color = PERIOD_COLORS[(period - 1) % PERIOD_COLORS.size]
+                        Column(
+                            modifier = Modifier
+                                .width(timeColWidth)
+                                .height(cellHeight)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(color)
+                                .padding(6.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center
+                        ) {
+                            Text(tr("$period-soat"), color = Color.White, fontWeight = FontWeight.Bold, fontSize = (13f * zoomScale).coerceIn(11f, 20f).sp)
+                            Text("${t.startTime}–${t.endTime}", color = Color.White.copy(alpha = 0.92f), fontSize = (10.5f * zoomScale).coerceIn(9f, 16f).sp)
+                        }
+                    }
+                }
+
+                BASE_DAYS.forEach { day ->
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Box(
+                            modifier = Modifier
+                                .width(colWidth)
+                                .height(headerHeight)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(Color(0xFF15803D)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(tr(day), color = Color.White, fontWeight = FontWeight.Bold, fontSize = (13f * zoomScale).coerceIn(11f, 20f).sp)
+                        }
+
+                        PERIODS.forEach { period ->
+                            val cellLessons = lessons.filter { it.day == day && it.period == period }
+                            val conflict = cellLessons.any { hasConflict(it) }
+
+                            Card(
+                                modifier = Modifier
+                                    .width(colWidth)
+                                    .height(cellHeight)
+                                    .clickable {
+                                        if (cellLessons.isEmpty()) onAddCell(day, period)
+                                        else onEditLesson(cellLessons.first())
+                                    },
+                                shape = RoundedCornerShape(12.dp),
+                                colors = CardDefaults.cardColors(
+                                    containerColor = when {
+                                        conflict -> Color(0xFFFEF2F2)
+                                        cellLessons.isNotEmpty() -> Color.White
+                                        else -> Color(0xFFF1F5F9)
+                                    }
+                                ),
+                                border = BorderStroke(
+                                    width = if (conflict) 1.5.dp else 1.dp,
+                                    color = if (conflict) Color(0xFFDC2626) else Color(0xFFCBD5E1)
+                                )
+                            ) {
+                                if (cellLessons.isEmpty()) {
+                                    Box(modifier = Modifier.fillMaxSize().padding(6.dp), contentAlignment = Alignment.Center) {
+                                        Text(tr("+ Dars qo'shish"), color = Color(0xFF64748B), fontSize = (12f * zoomScale).coerceIn(10f, 18f).sp)
+                                    }
+                                } else {
+                                    Column(
+                                        modifier = Modifier.fillMaxSize().padding(6.dp),
+                                        verticalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            cellLessons.take(2).forEach { l ->
+                                                Text(
+                                                    text = tr(l.subject) +
+                                                        if (l.isSplitGroup && l.groupName.isNotBlank()) tr(" (${l.groupName})") else "",
+                                                    fontWeight = FontWeight.Bold,
+                                                    fontSize = (12.5f * zoomScale).coerceIn(10f, 19f).sp,
+                                                    color = Color(0xFF0F172A),
+                                                    maxLines = 1
+                                                )
+                                                Text(
+                                                    text = tr(l.teacher),
+                                                    fontSize = (11f * zoomScale).coerceIn(9f, 17f).sp,
+                                                    color = Color(0xFF334155),
+                                                    maxLines = 1
+                                                )
+                                            }
+                                            val firstRoom = cellLessons.first().room
+                                            if (firstRoom.isNotBlank()) {
+                                                Text(
+                                                    text = tr(firstRoom),
+                                                    fontSize = (10.5f * zoomScale).coerceIn(9f, 16f).sp,
+                                                    color = if (conflict) Color(0xFFDC2626) else Color(0xFF1D4ED8),
+                                                    maxLines = 1
+                                                )
+                                            }
+                                        }
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.End
+                                        ) {
+                                            IconButton(onClick = { onAddCell(day, period) }, modifier = Modifier.size(22.dp)) {
+                                                Icon(Icons.Default.Add, contentDescription = null, tint = Color(0xFF15803D), modifier = Modifier.size(15.dp))
+                                            }
+                                            IconButton(onClick = { onEditLesson(cellLessons.first()) }, modifier = Modifier.size(22.dp)) {
+                                                Icon(Icons.Default.Edit, contentDescription = null, tint = Color(0xFF1D4ED8), modifier = Modifier.size(15.dp))
+                                            }
+                                            IconButton(onClick = { onDeleteLesson(cellLessons.first().id) }, modifier = Modifier.size(22.dp)) {
+                                                Icon(Icons.Default.Delete, contentDescription = null, tint = Color(0xFFDC2626), modifier = Modifier.size(15.dp))
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 @Composable
 private fun CropAndEditOcrDialog(
     isCyrillic: Boolean,
     bitmap: Bitmap,
-    initialText: String,
     defaultClass: String,
     defaultShift: Int,
     onDismiss: () -> Unit,
@@ -1348,7 +1617,7 @@ private fun CropAndEditOcrDialog(
 
     var classText by remember { mutableStateOf(defaultClass) }
     var shiftNum by remember { mutableIntStateOf(defaultShift) }
-    var editedText by remember { mutableStateOf(initialText) }
+    var editedText by remember { mutableStateOf("") }
     var isScanning by remember { mutableStateOf(false) }
 
     fun recognizeSelectedRegion() {
@@ -1388,11 +1657,7 @@ private fun CropAndEditOcrDialog(
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Text(
-                    text = tr("Rasmda kerakli joyni barmoq bilan tortib belgilang:"),
-                    fontSize = 12.sp,
-                    color = Color(0xFF475569)
-                )
+                Text(tr("Rasmda kerakli joyni barmoq bilan tortib belgilang:"), fontSize = 12.sp, color = Color(0xFF475569))
 
                 Box(
                     modifier = Modifier
@@ -1422,11 +1687,7 @@ private fun CropAndEditOcrDialog(
                             )
                         }
                 ) {
-                    Image(
-                        bitmap = bitmap.asImageBitmap(),
-                        contentDescription = null,
-                        modifier = Modifier.fillMaxSize()
-                    )
+                    Image(bitmap = bitmap.asImageBitmap(), contentDescription = null, modifier = Modifier.fillMaxSize())
                     Canvas(modifier = Modifier.fillMaxSize()) {
                         val l = min(startFrac.x, endFrac.x) * size.width
                         val t = min(startFrac.y, endFrac.y) * size.height
@@ -1459,33 +1720,16 @@ private fun CropAndEditOcrDialog(
                     FilterChip(selected = shiftNum == 2, onClick = { shiftNum = 2 }, label = { Text(tr("2-smena")) })
                 }
 
-                OutlinedTextField(
-                    value = classText,
-                    onValueChange = { classText = it },
-                    label = { Text(tr("Sinf")) },
-                    singleLine = true
-                )
-
-                OutlinedTextField(
-                    value = editedText,
-                    onValueChange = { editedText = it },
-                    modifier = Modifier.height(140.dp),
-                    label = { Text(tr("Matnni tahrirlash (har satr bir ma'lumot)")) }
-                )
+                OutlinedTextField(value = classText, onValueChange = { classText = it }, label = { Text(tr("Sinf")) }, singleLine = true)
+                OutlinedTextField(value = editedText, onValueChange = { editedText = it }, modifier = Modifier.height(140.dp), label = { Text(tr("Matnni tahrirlash")) })
             }
         },
         confirmButton = {
-            TextButton(
-                onClick = {
-                    onConfirmImport(editedText, classText.trim().ifEmpty { defaultClass }, shiftNum)
-                }
-            ) {
+            TextButton(onClick = { onConfirmImport(editedText, classText.trim().ifEmpty { defaultClass }, shiftNum) }) {
                 Text(tr("Jadvalga qo'shish"))
             }
         },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text(tr("Bekor qilish")) }
-        }
+        dismissButton = { TextButton(onClick = onDismiss) { Text(tr("Bekor qilish")) } }
     )
 }
 
@@ -1495,9 +1739,7 @@ private fun buildSmartTextFromVision(visionText: Text): String {
     for (b in visionText.textBlocks) {
         for (l in b.lines) {
             val t = l.text.trim()
-            if (t.isNotEmpty()) {
-                items.add(Item(t, l.boundingBox?.top ?: 0, l.boundingBox?.left ?: 0))
-            }
+            if (t.isNotEmpty()) items.add(Item(t, l.boundingBox?.top ?: 0, l.boundingBox?.left ?: 0))
         }
     }
     if (items.isEmpty()) return visionText.text
@@ -1531,18 +1773,10 @@ private fun ExcelExportDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(tr("Qaysi jadvalni Excel (.xls) fayl qilib saqlashni tanlang:"), fontSize = 13.sp)
-                Button(
-                    onClick = onExportSelectedClass,
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF15803D))
-                ) {
+                Button(onClick = onExportSelectedClass, modifier = Modifier.fillMaxWidth(), colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF15803D))) {
                     Text(tr("Faqat $selectedClass ($selectedShift-smena) jadvali"))
                 }
-                Button(
-                    onClick = onExportAll,
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1D4ED8))
-                ) {
+                Button(onClick = onExportAll, modifier = Modifier.fillMaxWidth(), colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1D4ED8))) {
                     Text(tr("Barcha sinf va smenalar jadvali"))
                 }
             }
@@ -1585,45 +1819,19 @@ private fun LoginScreen(
             colors = CardDefaults.cardColors(containerColor = Color.White),
             border = BorderStroke(1.dp, Color(0xFFBFDBFE))
         ) {
-            Column(
-                modifier = Modifier.padding(20.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
+            Column(modifier = Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                     Text(tr("eMaktab Jadval"), fontWeight = FontWeight.Bold, fontSize = 20.sp, color = Color(0xFF1D4ED8))
-                    FilterChip(
-                        selected = isCyrillic,
-                        onClick = onToggleScript,
-                        label = { Text(if (isCyrillic) "Кирилл" else "Lotin") }
-                    )
+                    FilterChip(selected = isCyrillic, onClick = onToggleScript, label = { Text(if (isCyrillic) "Кирилл" else "Lotin") })
                 }
                 Text(tr("Dasturga kirish"), fontSize = 14.sp, color = Color(0xFF475569))
-                OutlinedTextField(
-                    value = username,
-                    onValueChange = { username = it },
-                    label = { Text(tr("Foydalanuvchi nomi")) },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                OutlinedTextField(
-                    value = pinCode,
-                    onValueChange = { pinCode = it.filter { ch -> ch.isDigit() } },
-                    label = { Text(tr("PIN-kod (standart: $adminPin)")) },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                if (errorMsg != null) {
-                    Text(text = tr(errorMsg!!), color = Color(0xFFDC2626), fontSize = 12.sp)
-                }
+                OutlinedTextField(value = username, onValueChange = { username = it }, label = { Text(tr("Foydalanuvchi nomi")) }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(value = pinCode, onValueChange = { pinCode = it.filter { ch -> ch.isDigit() } }, label = { Text(tr("PIN-kod (standart: $adminPin)")) }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                if (errorMsg != null) Text(text = tr(errorMsg!!), color = Color(0xFFDC2626), fontSize = 12.sp)
                 Button(
                     onClick = {
-                        if (pinCode.isNotEmpty() && pinCode != adminPin) {
-                            errorMsg = "PIN-kod noto'g'ri"
-                        } else {
+                        if (pinCode.isNotEmpty() && pinCode != adminPin) errorMsg = "PIN-kod noto'g'ri"
+                        else {
                             errorMsg = null
                             onLoginSuccess(username.trim().ifEmpty { "Foydalanuvchi" })
                         }
@@ -1685,9 +1893,7 @@ private fun ExcelWordImportDialog(
         }
     }
 
-    val filePicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.GetContent()
-    ) { uri: Uri? ->
+    val filePicker = rememberLauncherForActivityResult(contract = ActivityResultContracts.GetContent()) { uri: Uri? ->
         if (uri != null) {
             try {
                 val content = readFileContent(uri)
@@ -1705,23 +1911,11 @@ private fun ExcelWordImportDialog(
         onDismissRequest = onDismiss,
         title = { Text(tr("Excel (.csv) va Word (.docx/.txt) import")) },
         text = {
-            Column(
-                modifier = Modifier.heightIn(max = 400.dp).verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Button(
-                    onClick = { filePicker.launch("*/*") },
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1D4ED8))
-                ) {
+            Column(modifier = Modifier.heightIn(max = 400.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = { filePicker.launch("*/*") }, modifier = Modifier.fillMaxWidth(), colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1D4ED8))) {
                     Text(tr("Excel (.csv) yoki Word (.docx/.txt) fayl tanlash"))
                 }
-                OutlinedTextField(
-                    value = textInput,
-                    onValueChange = { textInput = it },
-                    modifier = Modifier.height(170.dp),
-                    label = { Text(tr("Jadval matni (| yoki ; bilan)")) }
-                )
+                OutlinedTextField(value = textInput, onValueChange = { textInput = it }, modifier = Modifier.height(170.dp), label = { Text(tr("Jadval matni (| yoki ; bilan)")) })
             }
         },
         confirmButton = { TextButton(onClick = { onImportText(textInput) }) { Text(tr("Import qilish")) } },
@@ -1743,657 +1937,4 @@ private fun parseScheduleLines(
     val result = mutableListOf<ScheduleEntry>()
     val baseId = System.currentTimeMillis()
     var activeDay = fallbackDay
-    var activePeriod = 1
-
-    lines.forEachIndexed { idx, line ->
-        val sep = if (line.contains("|")) "|" else if (line.contains(";")) ";" else null
-        if (sep != null) {
-            val parts = line.split(sep).map { it.trim() }.filter { it.isNotEmpty() }
-            if (parts.size >= 3) {
-                val firstDigitShift = parts[0].toIntOrNull()
-                if (firstDigitShift == 1 || firstDigitShift == 2) {
-                    val sh = firstDigitShift
-                    val d = normalizeDayCanonical(parts.getOrElse(1) { fallbackDay })
-                    val per = parts.getOrElse(2) { "1" }.filter { it.isDigit() }.toIntOrNull()?.coerceIn(1, 7) ?: 1
-                    val cls = parts.getOrElse(3) { defaultClass }
-                    val sub = parts.getOrElse(4) { "" }
-                    val tch = parts.getOrElse(5) { "Ko'rsatilmagan" }
-                    val rm = parts.getOrElse(6) { "" }
-                    if (sub.isNotBlank() && !sub.equals("Fan", true)) {
-                        result.add(ScheduleEntry(baseId + idx, sh, d, per, cls, sub, tch, rm))
-                        return@forEachIndexed
-                    }
-                } else {
-                    val d = detectDayOrNull(parts[0]) ?: activeDay
-                    val per = parts[0].filter { it.isDigit() }.toIntOrNull()?.coerceIn(1, 7)
-                        ?: parts.getOrNull(1)?.filter { it.isDigit() }?.toIntOrNull()?.coerceIn(1, 7)
-                        ?: activePeriod
-                    val tm = timeRegex.find(line)
-                    if (tm != null) {
-                        val tObj = baseTimes.first { it.period == per }
-                        baseTimes[per - 1] = tObj.copy(startTime = tm.groupValues[1], endTime = tm.groupValues[2])
-                        timesChanged = true
-                    }
-                    val cleanParts = parts.filter {
-                        detectDayOrNull(it) == null && it.toIntOrNull() == null && !timeRegex.containsMatchIn(it)
-                    }
-                    val sub = cleanParts.getOrNull(0) ?: ""
-                    val tch = cleanParts.getOrNull(1) ?: "Ko'rsatilmagan"
-                    val rm = cleanParts.getOrNull(2) ?: ""
-                    if (sub.isNotBlank()) {
-                        result.add(ScheduleEntry(baseId + idx, defaultShift, d, per, defaultClass, sub, tch, rm))
-                        return@forEachIndexed
-                    }
-                }
-            }
-        }
-
-        val foundDay = detectDayOrNull(line)
-        if (foundDay != null && line.length < 30) {
-            activeDay = foundDay
-            return@forEachIndexed
-        }
-
-        line.toIntOrNull()?.let { n ->
-            if (n in 1..7) {
-                activePeriod = n
-                return@forEachIndexed
-            }
-        }
-
-        val tm = timeRegex.find(line)
-        if (tm != null) {
-            val tObj = baseTimes.first { it.period == activePeriod }
-            baseTimes[activePeriod - 1] = tObj.copy(startTime = tm.groupValues[1], endTime = tm.groupValues[2])
-            timesChanged = true
-        }
-
-        val cleaned = line.replace(timeRegex, "").trim()
-        if (cleaned.isNotEmpty()) {
-            val prev = result.lastOrNull()
-            if (prev != null && prev.day == activeDay && prev.period == activePeriod &&
-                (cleaned.contains("kabinet", true) || cleaned.contains("xona", true) || cleaned.contains("хона", true))
-            ) {
-                result[result.lastIndex] = prev.copy(room = cleaned)
-            } else if (prev != null && prev.day == activeDay && prev.period == activePeriod &&
-                prev.teacher == "Ko'rsatilmagan"
-            ) {
-                result[result.lastIndex] = prev.copy(teacher = cleaned)
-            } else {
-                result.add(
-                    ScheduleEntry(
-                        id = baseId + idx,
-                        shift = defaultShift,
-                        day = activeDay,
-                        period = activePeriod,
-                        className = defaultClass,
-                        subject = cleaned,
-                        teacher = "Ko'rsatilmagan",
-                        room = ""
-                    )
-                )
-            }
-        }
-    }
-
-    return Pair(result, if (timesChanged) baseTimes else null)
-}
-
-@Composable
-private fun HorizontalScheduleMatrix(
-    selectedClass: String,
-    selectedShift: Int,
-    lessons: List<ScheduleEntry>,
-    isCyrillic: Boolean,
-    getPeriodTime: (Int) -> PeriodTime,
-    hasConflict: (ScheduleEntry) -> Boolean,
-    onAddCell: (day: String, period: Int) -> Unit,
-    onEditLesson: (ScheduleEntry) -> Unit,
-    onDeleteLesson: (Long) -> Unit
-) {
-    fun tr(s: String) = formatScript(s, isCyrillic)
-
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(bottom = 80.dp)
-    ) {
-        Text(
-            text = tr("$selectedClass ($selectedShift-smena) — Gorizontal jadval"),
-            fontWeight = FontWeight.Bold,
-            fontSize = 14.sp,
-            color = Color(0xFF1E3A8A),
-            modifier = Modifier.padding(bottom = 6.dp)
-        )
-
-        Row(
-            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Box(
-                    modifier = Modifier
-                        .width(96.dp)
-                        .height(48.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(Color(0xFF1D4ED8)),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(tr("Soat / Vaqt"), color = Color.White, fontWeight = FontWeight.Bold, fontSize = 12.sp)
-                }
-
-                PERIODS.forEach { period ->
-                    val t = getPeriodTime(period)
-                    val color = PERIOD_COLORS[(period - 1) % PERIOD_COLORS.size]
-                    Column(
-                        modifier = Modifier
-                            .width(96.dp)
-                            .height(112.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(color)
-                            .padding(8.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.Center
-                    ) {
-                        Text(tr("$period-soat"), color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp)
-                        Spacer(modifier = Modifier.height(2.dp))
-                        Text("${t.startTime}–${t.endTime}", color = Color.White.copy(alpha = 0.92f), fontSize = 11.sp)
-                    }
-                }
-            }
-
-            BASE_DAYS.forEach { day ->
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Box(
-                        modifier = Modifier
-                            .width(164.dp)
-                            .height(48.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(Color(0xFF15803D)),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(tr(day), color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                    }
-
-                    PERIODS.forEach { period ->
-                        val cellLessons = lessons.filter { it.day == day && it.period == period }
-                        val conflict = cellLessons.any { hasConflict(it) } || cellLessons.size > 1
-
-                        Card(
-                            modifier = Modifier
-                                .width(164.dp)
-                                .height(112.dp)
-                                .clickable {
-                                    if (cellLessons.isEmpty()) onAddCell(day, period)
-                                    else onEditLesson(cellLessons.first())
-                                },
-                            shape = RoundedCornerShape(12.dp),
-                            colors = CardDefaults.cardColors(
-                                containerColor = when {
-                                    conflict -> Color(0xFFFEF2F2)
-                                    cellLessons.isNotEmpty() -> Color.White
-                                    else -> Color(0xFFF1F5F9)
-                                }
-                            ),
-                            border = BorderStroke(
-                                width = if (conflict) 1.5.dp else 1.dp,
-                                color = if (conflict) Color(0xFFDC2626) else Color(0xFFCBD5E1)
-                            )
-                        ) {
-                            if (cellLessons.isEmpty()) {
-                                Box(modifier = Modifier.fillMaxSize().padding(8.dp), contentAlignment = Alignment.Center) {
-                                    Text(tr("+ Dars qo'shish"), color = Color(0xFF64748B), fontSize = 12.sp)
-                                }
-                            } else {
-                                Column(
-                                    modifier = Modifier.fillMaxSize().padding(6.dp),
-                                    verticalArrangement = Arrangement.SpaceBetween
-                                ) {
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        val l = cellLessons.first()
-                                        Text(tr(l.subject), fontWeight = FontWeight.Bold, fontSize = 13.sp, color = Color(0xFF0F172A), maxLines = 1)
-                                        Text(tr(l.teacher), fontSize = 11.sp, color = Color(0xFF334155), maxLines = 1)
-                                        Text(
-                                            text = if (l.room.isNotBlank()) tr(l.room) else tr("Xona yo'q"),
-                                            fontSize = 11.sp,
-                                            color = if (conflict) Color(0xFFDC2626) else Color(0xFF1D4ED8),
-                                            maxLines = 1
-                                        )
-                                    }
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.End
-                                    ) {
-                                        IconButton(onClick = { onAddCell(day, period) }, modifier = Modifier.size(24.dp)) {
-                                            Icon(Icons.Default.Add, contentDescription = null, tint = Color(0xFF15803D), modifier = Modifier.size(16.dp))
-                                        }
-                                        IconButton(onClick = { onEditLesson(cellLessons.first()) }, modifier = Modifier.size(24.dp)) {
-                                            Icon(Icons.Default.Edit, contentDescription = null, tint = Color(0xFF1D4ED8), modifier = Modifier.size(16.dp))
-                                        }
-                                        IconButton(onClick = { onDeleteLesson(cellLessons.first().id) }, modifier = Modifier.size(24.dp)) {
-                                            Icon(Icons.Default.Delete, contentDescription = null, tint = Color(0xFFDC2626), modifier = Modifier.size(16.dp))
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun EmptyInfoCard(text: String, actionLabel: String? = null, onAction: (() -> Unit)? = null) {
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(14.dp),
-        colors = CardDefaults.cardColors(containerColor = Color.White),
-        border = BorderStroke(1.dp, Color(0xFFCBD5E1))
-    ) {
-        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text(text = text, color = Color(0xFF64748B), fontSize = 14.sp)
-            if (actionLabel != null && onAction != null) {
-                TextButton(onClick = onAction, contentPadding = PaddingValues(0.dp)) {
-                    Text(actionLabel, color = Color(0xFF15803D), fontWeight = FontWeight.Bold)
-                }
-            }
-        }
-    }
-}
-
-@Composable
-fun EntryEditorDialog(
-    isCyrillic: Boolean,
-    initial: ScheduleEntry?,
-    defaultShift: Int,
-    defaultDay: String,
-    defaultPeriod: Int,
-    defaultClass: String,
-    classesList: List<String>,
-    shift1Times: List<PeriodTime>,
-    shift2Times: List<PeriodTime>,
-    onDismiss: () -> Unit,
-    onSave: (ScheduleEntry) -> Unit
-) {
-    fun tr(s: String) = formatScript(s, isCyrillic)
-    var shiftNum by remember(initial) { mutableIntStateOf(initial?.shift ?: defaultShift) }
-    var day by remember(initial) { mutableStateOf(initial?.day ?: defaultDay) }
-    var periodText by remember(initial) { mutableStateOf((initial?.period ?: defaultPeriod).toString()) }
-    var className by remember(initial) { mutableStateOf(initial?.className ?: defaultClass) }
-    var subject by remember(initial) { mutableStateOf(initial?.subject ?: "") }
-    var teacher by remember(initial) {
-        mutableStateOf(if (initial?.teacher == "Ko'rsatilmagan") "" else (initial?.teacher ?: ""))
-    }
-    var room by remember(initial) { mutableStateOf(initial?.room ?: "") }
-
-    val pNum = periodText.toIntOrNull()?.coerceIn(1, 7) ?: 1
-    val pTime = if (shiftNum == 2) {
-        shift2Times.find { it.period == pNum } ?: DEFAULT_SHIFT_2_TIMES.first { it.period == pNum }
-    } else {
-        shift1Times.find { it.period == pNum } ?: DEFAULT_SHIFT_1_TIMES.first { it.period == pNum }
-    }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(tr(if (initial != null) "Darsni tahrirlash" else "Yangi dars qo'shish")) },
-        text = {
-            Column(modifier = Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilterChip(selected = shiftNum == 1, onClick = { shiftNum = 1 }, label = { Text(tr("1-smena")) })
-                    FilterChip(selected = shiftNum == 2, onClick = { shiftNum = 2 }, label = { Text(tr("2-smena")) })
-                }
-                OutlinedTextField(
-                    value = className,
-                    onValueChange = { className = it },
-                    label = { Text(tr("Sinf (masalan: 5-A)")) },
-                    supportingText = { Text(tr("Mavjud: ${classesList.take(6).joinToString(", ")}")) },
-                    singleLine = true
-                )
-                OutlinedTextField(
-                    value = day,
-                    onValueChange = { day = it },
-                    label = { Text(tr("Hafta kuni")) },
-                    singleLine = true
-                )
-                OutlinedTextField(
-                    value = periodText,
-                    onValueChange = { periodText = it.filter { ch -> ch.isDigit() } },
-                    label = { Text(tr("Dars soati (1–7)")) },
-                    supportingText = { Text(tr("Vaqti: ${pTime.startTime}–${pTime.endTime} • Tanaffus: ${pTime.breakMinutes} daq")) },
-                    singleLine = true
-                )
-                OutlinedTextField(value = subject, onValueChange = { subject = it }, label = { Text(tr("Fan nomi")) }, singleLine = true)
-                OutlinedTextField(value = teacher, onValueChange = { teacher = it }, label = { Text(tr("O'qituvchi F.I.Sh.")) }, singleLine = true)
-                OutlinedTextField(value = room, onValueChange = { room = it }, label = { Text(tr("Sinf xonasi")) }, singleLine = true)
-            }
-        },
-        confirmButton = {
-            TextButton(
-                onClick = {
-                    val p = periodText.toIntOrNull()?.coerceIn(1, 7) ?: 1
-                    if (className.isNotBlank() && subject.isNotBlank()) {
-                        onSave(
-                            ScheduleEntry(
-                                id = initial?.id ?: System.currentTimeMillis(),
-                                shift = shiftNum,
-                                day = normalizeDayCanonical(day.ifBlank { "Dushanba" }),
-                                period = p,
-                                className = className.trim(),
-                                subject = subject.trim(),
-                                teacher = teacher.trim().ifEmpty { "Ko'rsatilmagan" },
-                                room = room.trim()
-                            )
-                        )
-                    }
-                }
-            ) { Text(tr("Saqlash")) }
-        },
-        dismissButton = { TextButton(onClick = onDismiss) { Text(tr("Bekor qilish")) } }
-    )
-}
-
-@Composable
-fun BellAndBreakDialog(
-    isCyrillic: Boolean,
-    initialShift: Int,
-    shift1Times: List<PeriodTime>,
-    shift2Times: List<PeriodTime>,
-    onDismiss: () -> Unit,
-    onSave: (List<PeriodTime>, List<PeriodTime>) -> Unit
-) {
-    fun tr(s: String) = formatScript(s, isCyrillic)
-    var editShift by remember { mutableIntStateOf(initialShift) }
-    val s1 = remember {
-        mutableStateListOf<PeriodTime>().apply {
-            PERIODS.forEach { p -> add(shift1Times.find { it.period == p } ?: DEFAULT_SHIFT_1_TIMES.first { it.period == p }) }
-        }
-    }
-    val s2 = remember {
-        mutableStateListOf<PeriodTime>().apply {
-            PERIODS.forEach { p -> add(shift2Times.find { it.period == p } ?: DEFAULT_SHIFT_2_TIMES.first { it.period == p }) }
-        }
-    }
-    val list = if (editShift == 2) s2 else s1
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(tr("Dars vaqtlari va tanaffus")) },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilterChip(selected = editShift == 1, onClick = { editShift = 1 }, label = { Text(tr("1-smena")) })
-                    FilterChip(selected = editShift == 2, onClick = { editShift = 2 }, label = { Text(tr("2-smena")) })
-                }
-                Column(modifier = Modifier.heightIn(max = 340.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    list.forEachIndexed { idx, item ->
-                        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text(tr("${item.period}-s:"), fontWeight = FontWeight.Bold, modifier = Modifier.width(34.dp))
-                            OutlinedTextField(value = item.startTime, onValueChange = { list[idx] = item.copy(startTime = it) }, label = { Text(tr("Bosh")) }, singleLine = true, modifier = Modifier.weight(1.2f))
-                            OutlinedTextField(value = item.endTime, onValueChange = { list[idx] = item.copy(endTime = it) }, label = { Text(tr("Tug")) }, singleLine = true, modifier = Modifier.weight(1.2f))
-                            OutlinedTextField(
-                                value = item.breakMinutes.toString(),
-                                onValueChange = { txt -> list[idx] = item.copy(breakMinutes = txt.filter { it.isDigit() }.toIntOrNull() ?: 0) },
-                                label = { Text(tr("Tan")) },
-                                singleLine = true,
-                                modifier = Modifier.weight(0.9f)
-                            )
-                        }
-                    }
-                }
-            }
-        },
-        confirmButton = { TextButton(onClick = { onSave(s1.toList(), s2.toList()) }) { Text(tr("Saqlash")) } },
-        dismissButton = { TextButton(onClick = onDismiss) { Text(tr("Bekor qilish")) } }
-    )
-}
-
-@Composable
-fun AutoScheduleDialog(
-    isCyrillic: Boolean,
-    existingEntries: List<ScheduleEntry>,
-    defaultShift: Int,
-    defaultClass: String,
-    onDismiss: () -> Unit,
-    onGenerate: (List<ScheduleEntry>, Int, Boolean) -> Unit
-) {
-    fun tr(s: String) = formatScript(s, isCyrillic)
-    var shiftNum by remember { mutableIntStateOf(defaultShift) }
-    var classesInput by remember { mutableStateOf(defaultClass) }
-    var maxLessonsText by remember { mutableStateOf("6") }
-    var replaceShift by remember { mutableStateOf(false) }
-    var subjectsInput by remember {
-        mutableStateOf(
-            "Matematika | Karimova M.A. | 12-xona | 4\n" +
-                "Ona tili | Rasulov J.T. | 14-xona | 3\n" +
-                "Ingliz tili | Aliyeva N.S. | 18-xona | 3\n" +
-                "Fizika | Hamidov T.D. | 21-xona | 2\n" +
-                "Tarix | Qodirov S.B. | 10-xona | 2"
-        )
-    }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(tr("Avtomatik jadval tuzish")) },
-        text = {
-            Column(modifier = Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilterChip(selected = shiftNum == 1, onClick = { shiftNum = 1 }, label = { Text(tr("1-smena")) })
-                    FilterChip(selected = shiftNum == 2, onClick = { shiftNum = 2 }, label = { Text(tr("2-smena")) })
-                }
-                OutlinedTextField(value = classesInput, onValueChange = { classesInput = it }, label = { Text(tr("Sinflar (5-A, 5-B)")) }, singleLine = true)
-                OutlinedTextField(value = maxLessonsText, onValueChange = { maxLessonsText = it.filter { ch -> ch.isDigit() } }, label = { Text(tr("Kunlik maks. dars (1–7)")) }, singleLine = true)
-                OutlinedTextField(value = subjectsInput, onValueChange = { subjectsInput = it }, modifier = Modifier.height(145.dp), label = { Text(tr("Fan | O'qituvchi | Xona | Haftalik soat")) })
-                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.clickable { replaceShift = !replaceShift }) {
-                    Checkbox(checked = replaceShift, onCheckedChange = { replaceShift = it })
-                    Text(tr("$shiftNum-smenadagi eski jadvalni almashtirish"), fontSize = 13.sp)
-                }
-            }
-        },
-        confirmButton = {
-            TextButton(
-                onClick = {
-                    val classList = classesInput.split(",").map { it.trim() }.filter { it.isNotEmpty() }
-                    data class LoadSpec(val subj: String, val teach: String, val room: String, val hrs: Int)
-
-                    val loads = subjectsInput.lines().map { it.trim() }.filter { it.isNotEmpty() }.mapNotNull { line ->
-                        val parts = line.split("|").map { it.trim() }
-                        if (parts.size < 2) return@mapNotNull null
-                        val subj = parts[0]
-                        val teach = parts[1].ifEmpty { "Ko'rsatilmagan" }
-                        val rm = parts.getOrNull(2)?.takeIf { !it.all { ch -> ch.isDigit() } } ?: ""
-                        val hrsStr = if (parts.getOrNull(2)?.all { ch -> ch.isDigit() } == true) parts[2] else parts.getOrNull(3) ?: "2"
-                        val hrs = hrsStr.filter { it.isDigit() }.toIntOrNull()?.coerceIn(1, 14) ?: 2
-                        if (subj.isBlank()) null else LoadSpec(subj, teach, rm, hrs)
-                    }
-
-                    val maxPerDay = maxLessonsText.toIntOrNull()?.coerceIn(1, 7) ?: 6
-                    val occupied = if (replaceShift) existingEntries.filterNot { it.shift == shiftNum }.toMutableList() else existingEntries.toMutableList()
-                    val generated = mutableListOf<ScheduleEntry>()
-                    var idGen = System.currentTimeMillis()
-
-                    for (cls in classList) {
-                        for (load in loads) {
-                            var placed = 0
-                            var dayIdx = 0
-                            var guard = 0
-                            while (placed < load.hrs && guard < 220) {
-                                guard++
-                                val day = BASE_DAYS[dayIdx % BASE_DAYS.size]
-                                dayIdx++
-                                val sameDaySameSubj = occupied.any {
-                                    it.shift == shiftNum && it.day == day && it.className.equals(cls, true) && it.subject.equals(load.subj, true)
-                                }
-                                if (sameDaySameSubj && guard < 60) continue
-
-                                for (period in 1..maxPerDay) {
-                                    val clsBusy = occupied.any { it.shift == shiftNum && it.day == day && it.period == period && it.className.equals(cls, true) }
-                                    val teachBusy = load.teach != "Ko'rsatilmagan" && occupied.any { it.shift == shiftNum && it.day == day && it.period == period && it.teacher.equals(load.teach, true) }
-                                    if (!clsBusy && !teachBusy) {
-                                        val entry = ScheduleEntry(idGen++, shiftNum, day, period, cls, load.subj, load.teach, load.room)
-                                        occupied.add(entry)
-                                        generated.add(entry)
-                                        placed++
-                                        break
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    onGenerate(generated, shiftNum, replaceShift)
-                }
-            ) { Text(tr("Tuzish")) }
-        },
-        dismissButton = { TextButton(onClick = onDismiss) { Text(tr("Bekor qilish")) } }
-    )
-}
-
-@Composable
-fun BackupAndDbDialog(
-    isCyrillic: Boolean,
-    entriesJson: String,
-    onDismiss: () -> Unit,
-    onRestore: (String) -> Unit
-) {
-    fun tr(s: String) = formatScript(s, isCyrillic)
-    var jsonText by remember(entriesJson) { mutableStateOf(entriesJson) }
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(tr("Zaxiralash va baza (JSON)")) },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(tr("Ma'lumotlar qurilmada saqlanadi. Nusxalang yoki tiklang:"), fontSize = 12.sp, color = Color(0xFF475569))
-                OutlinedTextField(value = jsonText, onValueChange = { jsonText = it }, modifier = Modifier.height(170.dp), label = { Text("JSON") })
-            }
-        },
-        confirmButton = { TextButton(onClick = { onRestore(jsonText) }) { Text(tr("Tiklash")) } },
-        dismissButton = { TextButton(onClick = onDismiss) { Text(tr("Yopish")) } }
-    )
-}
-
-@Composable
-fun AdminPinDialog(
-    isCyrillic: Boolean,
-    isUnlocked: Boolean,
-    currentPin: String,
-    onDismiss: () -> Unit,
-    onUnlock: (String) -> Unit,
-    onChangePin: (String) -> Unit,
-    onLock: () -> Unit,
-    onClearAll: () -> Unit
-) {
-    fun tr(s: String) = formatScript(s, isCyrillic)
-    var pinInput by remember { mutableStateOf("") }
-    var newPinInput by remember { mutableStateOf(currentPin) }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(tr("Administrator boshqaruvi")) },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (!isUnlocked) {
-                    Text(tr("PIN-kod kiriting (standart: $currentPin)."), fontSize = 13.sp)
-                    OutlinedTextField(value = pinInput, onValueChange = { pinInput = it.filter { ch -> ch.isDigit() } }, label = { Text(tr("PIN-kod")) }, singleLine = true)
-                } else {
-                    Text(tr("Admin rejimi ochiq."), fontWeight = FontWeight.SemiBold, color = Color(0xFF15803D))
-                    OutlinedTextField(value = newPinInput, onValueChange = { newPinInput = it.filter { ch -> ch.isDigit() } }, label = { Text(tr("Yangi PIN-kod")) }, singleLine = true)
-                    TextButton(onClick = { onChangePin(newPinInput) }) { Text(tr("PIN-kodni yangilash")) }
-                    TextButton(onClick = onClearAll) { Text(tr("Barcha jadvallarni tozalash"), color = Color(0xFFDC2626)) }
-                }
-            }
-        },
-        confirmButton = {
-            if (!isUnlocked) TextButton(onClick = { onUnlock(pinInput) }) { Text(tr("Kirish")) }
-            else TextButton(onClick = onLock) { Text(tr("Qulflash")) }
-        },
-        dismissButton = { TextButton(onClick = onDismiss) { Text(tr("Bekor qilish")) } }
-    )
-}
-
-private fun loadClasses(raw: String?): List<String> {
-    if (raw.isNullOrBlank()) return DEFAULT_CLASSES
-    return try {
-        val arr = JSONArray(raw)
-        val loaded = (0 until arr.length()).map { arr.getString(it).trim() }.filter { it.isNotEmpty() }
-        if (loaded.isEmpty()) DEFAULT_CLASSES else loaded
-    } catch (_: Exception) {
-        DEFAULT_CLASSES
-    }
-}
-
-private fun encodeEntries(list: List<ScheduleEntry>): String {
-    val arr = JSONArray()
-    list.forEach { item ->
-        arr.put(
-            JSONObject().apply {
-                put("id", item.id)
-                put("shift", item.shift)
-                put("day", item.day)
-                put("period", item.period)
-                put("className", item.className)
-                put("subject", item.subject)
-                put("teacher", item.teacher)
-                put("room", item.room)
-            }
-        )
-    }
-    return arr.toString()
-}
-
-private fun loadEntries(raw: String?): List<ScheduleEntry> {
-    if (raw.isNullOrBlank()) return emptyList()
-    return try {
-        val arr = JSONArray(raw)
-        (0 until arr.length()).map { i ->
-            val obj = arr.getJSONObject(i)
-            ScheduleEntry(
-                id = obj.optLong("id", System.currentTimeMillis() + i),
-                shift = obj.optInt("shift", 1).coerceIn(1, 2),
-                day = normalizeDayCanonical(obj.optString("day", "Dushanba")),
-                period = obj.optInt("period", 1).coerceIn(1, 7),
-                className = obj.optString("className", ""),
-                subject = obj.optString("subject", ""),
-                teacher = obj.optString("teacher", ""),
-                room = obj.optString("room", "")
-            )
-        }
-    } catch (_: Exception) {
-        emptyList()
-    }
-}
-
-private fun encodePeriodTimes(list: List<PeriodTime>): String {
-    val arr = JSONArray()
-    list.forEach { item ->
-        arr.put(
-            JSONObject().apply {
-                put("period", item.period)
-                put("startTime", item.startTime)
-                put("endTime", item.endTime)
-                put("breakMinutes", item.breakMinutes)
-            }
-        )
-    }
-    return arr.toString()
-}
-
-private fun loadPeriodTimes(raw: String?, defaults: List<PeriodTime>): List<PeriodTime> {
-    if (raw.isNullOrBlank()) return defaults
-    return try {
-        val arr = JSONArray(raw)
-        val loaded = (0 until arr.length()).map { i ->
-            val obj = arr.getJSONObject(i)
-            PeriodTime(
-                period = obj.optInt("period", i + 1).coerceIn(1, 7),
-                startTime = obj.optString("startTime", defaults[i % 7].startTime),
-                endTime = obj.optString("endTime", defaults[i % 7].endTime),
-                breakMinutes = obj.optInt("breakMinutes", defaults[i % 7].breakMinutes)
-            )
-        }
-        if (loaded.size == 7) loaded else defaults
-    } catch (_: Exception) {
-        defaults
-    }
-}
+    var activePeriod =
