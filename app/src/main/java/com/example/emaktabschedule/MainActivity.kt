@@ -44,6 +44,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
 import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.Text
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import org.json.JSONArray
@@ -113,7 +114,6 @@ private val PERIOD_COLORS = listOf(
     Color(0xFF166534)
 )
 
-// Лотин <-> Кирилл ўтказгич
 private fun toCyrillic(text: String): String {
     if (text.isEmpty()) return text
     var s = text
@@ -158,9 +158,7 @@ private fun toCyrillic(text: String): String {
         '\'' to 'ъ', '’' to 'ъ', '`' to 'ъ'
     )
     return buildString(s.length) {
-        for (ch in s) {
-            append(map[ch] ?: ch)
-        }
+        for (ch in s) append(map[ch] ?: ch)
     }
 }
 
@@ -206,28 +204,27 @@ private fun toLatin(text: String): String {
         "Ҳ" to "H", "ҳ" to "h"
     )
     var res = text
-    for ((k, v) in map) {
-        res = res.replace(k, v)
-    }
+    for ((k, v) in map) res = res.replace(k, v)
     return res
 }
 
-private fun formatScript(text: String, isCyrillic: Boolean): String {
-    return if (isCyrillic) toCyrillic(text) else toLatin(text)
-}
+private fun formatScript(text: String, isCyrillic: Boolean): String =
+    if (isCyrillic) toCyrillic(text) else toLatin(text)
 
-private fun normalizeDayCanonical(raw: String): String {
+private fun detectDayOrNull(raw: String): String? {
     val low = raw.trim().lowercase()
     return when {
-        low.startsWith("dush") || low.startsWith("душ") -> "Dushanba"
-        low.startsWith("sesh") || low.startsWith("сеш") -> "Seshanba"
-        low.startsWith("chor") || low.startsWith("чор") -> "Chorshanba"
-        low.startsWith("pay") || low.startsWith("пай") -> "Payshanba"
-        low.startsWith("jum") || low.startsWith("жум") -> "Juma"
-        low.startsWith("shan") || low.startsWith("шан") -> "Shanba"
-        else -> "Dushanba"
+        low.contains("dush") || low.contains("душ") -> "Dushanba"
+        low.contains("sesh") || low.contains("сеш") -> "Seshanba"
+        low.contains("chor") || low.contains("чор") -> "Chorshanba"
+        low.contains("pay") || low.contains("пай") -> "Payshanba"
+        low.contains("jum") || low.contains("жум") -> "Juma"
+        low.contains("shan") || low.contains("шан") -> "Shanba"
+        else -> null
     }
 }
+
+private fun normalizeDayCanonical(raw: String): String = detectDayOrNull(raw) ?: "Dushanba"
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -324,39 +321,67 @@ fun EMaktabScheduleApp() {
         return list.find { it.period == period } ?: defaults.first { it.period == period }
     }
 
-    fun hasConflict(entry: ScheduleEntry): Boolean {
+    fun getConflictReasons(entry: ScheduleEntry): List<String> {
         val sameSlot = entries.filter {
             it.shift == entry.shift && it.day == entry.day && it.period == entry.period && it.id != entry.id
         }
-        val teacherConflict = entry.teacher.isNotBlank() &&
+        val reasons = mutableListOf<String>()
+        if (sameSlot.any { it.className.equals(entry.className, ignoreCase = true) }) {
+            reasons.add("${entry.className} (${entry.day}, ${entry.period}-soat)")
+        }
+        if (entry.teacher.isNotBlank() &&
             entry.teacher != "Ko'rsatilmagan" &&
             entry.teacher != "Кўрсатилмаган" &&
             sameSlot.any { it.teacher.equals(entry.teacher, ignoreCase = true) }
-        val classConflict = sameSlot.any { it.className.equals(entry.className, ignoreCase = true) }
-        return teacherConflict || classConflict
+        ) {
+            reasons.add("${entry.teacher} (${entry.day}, ${entry.period}-soat)")
+        }
+        return reasons
     }
 
-    fun applyImportedItems(rawText: String, targetClass: String, shift: Int, fallbackDay: String): Int {
-        val (parsed, newTimes) = parseScheduleLines(rawText, targetClass, shift, fallbackDay)
+    fun hasConflict(entry: ScheduleEntry): Boolean = getConflictReasons(entry).isNotEmpty()
+
+    fun mergeImportedEntries(
+        parsed: List<ScheduleEntry>,
+        newTimes: List<PeriodTime>?,
+        shift: Int
+    ): Int {
         if (newTimes != null) {
             if (shift == 2) saveShift2Times(newTimes) else saveShift1Times(newTimes)
         }
-        if (parsed.isNotEmpty()) {
-            val extraClasses = parsed.map { it.className }.filter { cls ->
-                classesList.none { it.equals(cls, ignoreCase = true) }
-            }
-            if (extraClasses.isNotEmpty()) {
-                saveClasses(classesList + extraClasses)
-            }
-            saveEntries(entries + parsed)
-            selectedShift = shift
-            selectedClass = parsed.first().className
+        if (parsed.isEmpty()) return 0
+
+        val extraClasses = parsed.map { it.className }.filter { cls ->
+            classesList.none { it.equals(cls, ignoreCase = true) }
         }
-        return parsed.size
+        if (extraClasses.isNotEmpty()) {
+            saveClasses(classesList + extraClasses)
+        }
+
+        // Бир хил кун+соат+синф+фан такрорланмаслиги учун текшириш
+        val filteredNew = parsed.filterNot { candidate ->
+            entries.any { existing ->
+                existing.shift == candidate.shift &&
+                    existing.day == candidate.day &&
+                    existing.period == candidate.period &&
+                    existing.className.equals(candidate.className, true) &&
+                    existing.subject.equals(candidate.subject, true)
+            }
+        }
+        val finalToAdd = if (filteredNew.isNotEmpty()) filteredNew else parsed
+        saveEntries(entries + finalToAdd)
+        selectedShift = shift
+        selectedClass = finalToAdd.first().className
+        return finalToAdd.size
     }
 
-    // 1. Расмдан керакли матнни дарҳол импорт қилиш (тамом!)
-    val directImageImportLauncher = rememberLauncherForActivityResult(
+    fun applyImportedText(rawText: String, targetClass: String, shift: Int, fallbackDay: String): Int {
+        val (parsed, newTimes) = parseScheduleLines(rawText, targetClass, shift, fallbackDay)
+        return mergeImportedEntries(parsed, newTimes, shift)
+    }
+
+    // Ақлли расмдан импорт (координата ва блок/сатрлар бўйича таҳлил, тамом!)
+    val smartImageImportLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.GetContent()
     ) { uri: Uri? ->
         if (uri != null) {
@@ -366,17 +391,18 @@ fun EMaktabScheduleApp() {
                 val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
                 recognizer.process(image)
                     .addOnSuccessListener { visionText ->
-                        val count = applyImportedItems(
-                            rawText = visionText.text,
+                        val (parsed, newTimes) = parseSmartVisionText(
+                            visionText = visionText,
                             targetClass = selectedClass,
                             shift = selectedShift,
                             fallbackDay = selectedDay
                         )
+                        val count = mergeImportedEntries(parsed, newTimes, selectedShift)
                         isReadingImage = false
                         if (count > 0) {
-                            Toast.makeText(context, tr("Rasmdan $count ta dars import qilindi. Tamom!"), Toast.LENGTH_LONG).show()
+                            Toast.makeText(context, tr("Rasmdan $count ta dars aniqlandi. Tamom!"), Toast.LENGTH_LONG).show()
                         } else {
-                            Toast.makeText(context, tr("Rasmdan dars satrlari topilmadi"), Toast.LENGTH_SHORT).show()
+                            Toast.makeText(context, tr("Rasmdan dars matni topilmadi"), Toast.LENGTH_SHORT).show()
                         }
                     }
                     .addOnFailureListener { e ->
@@ -390,7 +416,6 @@ fun EMaktabScheduleApp() {
         }
     }
 
-    // Кириш экрани (4-янгилик: Дастурга кириш ва чиқиш)
     if (!isLoggedIn) {
         LoginScreen(
             isCyrillic = isCyrillic,
@@ -462,6 +487,11 @@ fun EMaktabScheduleApp() {
     val dayShiftEntries = shiftEntries.filter { it.day == selectedDay }
     val classWeeklyEntries = shiftEntries.filter { it.className.equals(selectedClass, ignoreCase = true) }
 
+    // 1. Паралел дарсларни аниқлаш
+    val conflictingEntries = remember(entries) {
+        entries.filter { hasConflict(it) }
+    }
+
     val searchedEntries = dayShiftEntries.filter { item ->
         searchQuery.isBlank() ||
             item.className.contains(searchQuery.trim(), ignoreCase = true) ||
@@ -498,7 +528,6 @@ fun EMaktabScheduleApp() {
                     }
                 },
                 actions = {
-                    // Лотин / Кирилл тугмаси
                     TextButton(
                         onClick = {
                             isCyrillic = !isCyrillic
@@ -515,15 +544,13 @@ fun EMaktabScheduleApp() {
                             fontSize = 11.sp
                         )
                     }
-                    // Расмдан импорт (тамом!)
-                    IconButton(onClick = { directImageImportLauncher.launch("image/*") }) {
+                    IconButton(onClick = { smartImageImportLauncher.launch("image/*") }) {
                         Icon(
                             Icons.Default.ImageSearch,
                             contentDescription = tr("Rasmdan import"),
                             tint = if (isReadingImage) Color(0xFF86EFAC) else Color.White
                         )
                     }
-                    // Excel / Word импорт
                     IconButton(onClick = { showDocImportDialog = true }) {
                         Icon(Icons.Default.Description, contentDescription = tr("Excel va Word import"))
                     }
@@ -546,7 +573,6 @@ fun EMaktabScheduleApp() {
                             tint = if (isAdminUnlocked) Color(0xFF86EFAC) else Color.White
                         )
                     }
-                    // Дастурдан чиқиш
                     IconButton(
                         onClick = {
                             isLoggedIn = false
@@ -583,6 +609,53 @@ fun EMaktabScheduleApp() {
         ) {
             if (isReadingImage) {
                 LinearProgressIndicator(modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp))
+            }
+
+            // Паралел дарс огоҳлантириш баннери
+            if (conflictingEntries.isNotEmpty()) {
+                val firstConflict = conflictingEntries.first()
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 6.dp)
+                        .clickable {
+                            editingEntry = firstConflict
+                            showEntryDialog = true
+                        },
+                    shape = RoundedCornerShape(12.dp),
+                    colors = CardDefaults.cardColors(containerColor = Color(0xFFFEF2F2)),
+                    border = BorderStroke(1.5.dp, Color(0xFFDC2626))
+                ) {
+                    Row(
+                        modifier = Modifier.padding(10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            Icons.Default.Warning,
+                            contentDescription = null,
+                            tint = Color(0xFFDC2626),
+                            modifier = Modifier.size(22.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = tr("OGOHLANTIRISH: ${conflictingEntries.size} ta parallel dars aniqlandi!"),
+                                color = Color(0xFF991B1B),
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 13.sp
+                            )
+                            Text(
+                                text = tr(
+                                    "${firstConflict.shift}-smena • ${firstConflict.day} • ${firstConflict.period}-soat • " +
+                                        "${firstConflict.className} (${firstConflict.subject} — ${firstConflict.teacher})"
+                                ),
+                                color = Color(0xFFB91C1C),
+                                fontSize = 12.sp,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                }
             }
 
             // 1. Smena + Sinf
@@ -867,6 +940,14 @@ fun EMaktabScheduleApp() {
                                                         fontSize = 13.sp,
                                                         color = Color(0xFF475569)
                                                     )
+                                                    if (conflict) {
+                                                        Text(
+                                                            text = tr("Parallel dars mavjud!"),
+                                                            fontSize = 11.sp,
+                                                            fontWeight = FontWeight.Bold,
+                                                            color = Color(0xFFDC2626)
+                                                        )
+                                                    }
                                                 }
 
                                                 IconButton(
@@ -928,11 +1009,14 @@ fun EMaktabScheduleApp() {
                                         Spacer(modifier = Modifier.height(6.dp))
                                         list.sortedBy { it.period }.forEach { item ->
                                             val t = getTimeForPeriod(item.shift, item.period)
+                                            val itemConflict = hasConflict(item)
                                             Text(
                                                 text = tr("• ${item.period}-soat (${t.startTime}–${t.endTime}): ${item.className} — ${item.subject}") +
-                                                    if (item.room.isNotBlank()) tr(" [${item.room}]") else "",
+                                                    if (item.room.isNotBlank()) tr(" [${item.room}]") else "" +
+                                                    if (itemConflict) tr(" [PARALLEL!]") else "",
                                                 fontSize = 13.sp,
-                                                color = Color(0xFF334155),
+                                                fontWeight = if (itemConflict) FontWeight.Bold else FontWeight.Normal,
+                                                color = if (itemConflict) Color(0xFFDC2626) else Color(0xFF334155),
                                                 modifier = Modifier
                                                     .padding(vertical = 2.dp)
                                                     .clickable {
@@ -1047,7 +1131,6 @@ fun EMaktabScheduleApp() {
         }
     }
 
-    // Excel va Word fayldan import (2-yangilik)
     if (showDocImportDialog) {
         ExcelWordImportDialog(
             isCyrillic = isCyrillic,
@@ -1056,7 +1139,7 @@ fun EMaktabScheduleApp() {
             defaultDay = selectedDay,
             onDismiss = { showDocImportDialog = false },
             onImportText = { raw ->
-                val count = applyImportedItems(raw, selectedClass, selectedShift, selectedDay)
+                val count = applyImportedText(raw, selectedClass, selectedShift, selectedDay)
                 showDocImportDialog = false
                 Toast.makeText(context, tr("$count ta dars import qilindi"), Toast.LENGTH_LONG).show()
             }
@@ -1110,6 +1193,14 @@ fun EMaktabScheduleApp() {
                 editingEntry = null
             },
             onSave = { saved ->
+                val warnings = getConflictReasons(saved)
+                if (warnings.isNotEmpty()) {
+                    Toast.makeText(
+                        context,
+                        tr("Diqqat! Parallel dars: ${warnings.joinToString(", ")}"),
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
                 if (saved.className.isNotBlank() && classesList.none { it.equals(saved.className, true) }) {
                     saveClasses(classesList + saved.className)
                 }
@@ -1216,6 +1307,158 @@ fun EMaktabScheduleApp() {
     }
 }
 
+// Ақлли OCR таҳлилчи: блок ва сатр координаталарига қараб дунё/горизонтал/вертикал сатрларни ажратади
+private fun parseSmartVisionText(
+    visionText: Text,
+    targetClass: String,
+    shift: Int,
+    fallbackDay: String
+): Pair<List<ScheduleEntry>, List<PeriodTime>?> {
+    val timeRegex = Regex("""(\d{1,2}:\d{2})\s*[-–]\s*(\d{1,2}:\d{2})""")
+    val classRegex = Regex("""\b(1[01]|[1-9])\s*[-–]?\s*[A-Za-zА-Яа-яЎўҚқҒғҲҳ]\b""")
+    val roomRegex = Regex("""(?i)\b(\d{1,3}\s*[-–]?\s*(xona|хона|kabinet|кабинет)|kabinet\s*yo['’`]?q|кабинет\s*йўқ)\b""")
+
+    val baseTimes = (if (shift == 2) DEFAULT_SHIFT_2_TIMES else DEFAULT_SHIFT_1_TIMES).toMutableList()
+    var timesChanged = false
+
+    data class VisualLine(val text: String, val top: Int, val left: Int)
+
+    val visualLines = mutableListOf<VisualLine>()
+    for (block in visionText.textBlocks) {
+        for (line in block.lines) {
+            val cleaned = line.text.trim()
+            if (cleaned.isNotEmpty()) {
+                val box = line.boundingBox
+                visualLines.add(VisualLine(cleaned, box?.top ?: 0, box?.left ?: 0))
+            }
+        }
+    }
+
+    if (visualLines.isEmpty()) {
+        return parseScheduleLines(visionText.text, targetClass, shift, fallbackDay)
+    }
+
+    // Бир хил горизонтал қаторга тушган элементларни бирлаштириш (жадвал қаторлари учун)
+    val sorted = visualLines.sortedWith(compareBy({ it.top }, { it.left }))
+    val mergedRows = mutableListOf<List<VisualLine>>()
+    for (item in sorted) {
+        val lastRow = mergedRows.lastOrNull()
+        val lastAvgTop = lastRow?.map { it.top }?.average() ?: -9999.0
+        if (lastRow != null && kotlin.math.abs(item.top - lastAvgTop) <= 28) {
+            mergedRows[mergedRows.lastIndex] = (lastRow + item).sortedBy { it.left }
+        } else {
+            mergedRows.add(listOf(item))
+        }
+    }
+
+    val result = mutableListOf<ScheduleEntry>()
+    val baseId = System.currentTimeMillis()
+    var currentDay = fallbackDay
+    var currentPeriod = 1
+    var currentClass = targetClass
+
+    mergedRows.forEachIndexed { rowIdx, rowItems ->
+        val rowJoined = rowItems.joinToString(" ") { it.text }
+
+        // Синф номи борми?
+        classRegex.find(rowJoined)?.value?.let { foundCls ->
+            currentClass = foundCls.replace(" ", "").uppercase()
+        }
+
+        // Ҳафта куни борми?
+        val foundDay = rowItems.firstNotNullOfOrNull { detectDayOrNull(it.text) }
+        if (foundDay != null && rowJoined.length < 36) {
+            currentDay = foundDay
+        }
+
+        // Вақт оралиғи борми?
+        val tm = timeRegex.find(rowJoined)
+        if (tm != null) {
+            val st = tm.groupValues[1]
+            val en = tm.groupValues[2]
+            val pMatch = rowItems.firstNotNullOfOrNull { v ->
+                v.text.trim().toIntOrNull()?.takeIf { it in 1..7 }
+            } ?: currentPeriod
+            currentPeriod = pMatch
+            val tObj = baseTimes.first { it.period == currentPeriod }
+            baseTimes[currentPeriod - 1] = tObj.copy(startTime = st, endTime = en)
+            timesChanged = true
+        }
+
+        // Агар фақат 1..7 сони бўлса — дарс соати
+        val standalonePeriod = rowJoined.trim().toIntOrNull()
+        if (standalonePeriod != null && standalonePeriod in 1..7 && tm == null) {
+            currentPeriod = standalonePeriod
+            return@forEachIndexed
+        }
+
+        // Хона / кабинетни ажратиш
+        val roomMatch = roomRegex.find(rowJoined)?.value?.trim() ?: ""
+
+        // Тозаланган матн (вақт, кун сарлавҳаси ва хонани олиб ташлаш)
+        val withoutNoise = rowJoined
+            .replace(timeRegex, "")
+            .replace(roomRegex, "")
+            .replace(Regex("""(?i)\b(dushanba|seshanba|chorshanba|payshanba|juma|shanba|душанба|сешанба|чоршанба|пайшанба|жума|шанба)\b"""), "")
+            .trim()
+
+        if (withoutNoise.isBlank() || withoutNoise.length < 2) return@forEachIndexed
+
+        // Фан ва ўқитувчини ажратиш (агар "|" ёки "/" ёки "-" билан ёки алоҳида устунда бўлса)
+        val parts = withoutNoise.split(Regex("""\s*\|\s*|\s*/\s*""")).map { it.trim() }.filter { it.isNotEmpty() }
+        if (parts.size >= 2) {
+            val subj = parts[0]
+            val teach = parts[1]
+            val rm = parts.getOrNull(2) ?: roomMatch
+            result.add(
+                ScheduleEntry(
+                    id = baseId + rowIdx,
+                    shift = shift,
+                    day = currentDay,
+                    period = currentPeriod,
+                    className = currentClass,
+                    subject = subj,
+                    teacher = teach,
+                    room = rm
+                )
+            )
+            return@forEachIndexed
+        }
+
+        // Агар қатор фақат ўқитувчи Ф.И.Ш. (масалан: "AXMATOVA G.F." ёки "Karimova M.A.") бўлса, аввалги дарсга қўшиш
+        val isTeacherOnly = withoutNoise.matches(Regex("""^[A-ZА-ЯЁЎҚҒҲa-zа-яёўқғҳ’'`.-]+\s+[A-ZА-ЯЁЎҚҒҲ]\.[A-ZА-ЯЁЎҚҒҲ]?\.?$"""))
+        val prev = result.lastOrNull()
+        if (isTeacherOnly && prev != null && prev.day == currentDay && prev.period == currentPeriod) {
+            result[result.lastIndex] = prev.copy(
+                teacher = if (prev.teacher == "Ko'rsatilmagan") withoutNoise else prev.teacher,
+                room = if (prev.room.isBlank() && roomMatch.isNotBlank()) roomMatch else prev.room
+            )
+            return@forEachIndexed
+        }
+
+        // Агар фақат хона бўлса, аввалги дарс хонасига қўшиш
+        if (withoutNoise.isEmpty() && roomMatch.isNotBlank() && prev != null) {
+            result[result.lastIndex] = prev.copy(room = roomMatch)
+            return@forEachIndexed
+        }
+
+        result.add(
+            ScheduleEntry(
+                id = baseId + rowIdx,
+                shift = shift,
+                day = currentDay,
+                period = currentPeriod,
+                className = currentClass,
+                subject = withoutNoise,
+                teacher = "Ko'rsatilmagan",
+                room = roomMatch
+            )
+        )
+    }
+
+    return Pair(result, if (timesChanged) baseTimes else null)
+}
+
 @Composable
 private fun LoginScreen(
     isCyrillic: Boolean,
@@ -1264,11 +1507,7 @@ private fun LoginScreen(
                     )
                 }
 
-                Text(
-                    text = tr("Dasturga kirish"),
-                    fontSize = 14.sp,
-                    color = Color(0xFF475569)
-                )
+                Text(text = tr("Dasturga kirish"), fontSize = 14.sp, color = Color(0xFF475569))
 
                 OutlinedTextField(
                     value = username,
@@ -1395,14 +1634,8 @@ private fun ExcelWordImportDialog(
                 )
             }
         },
-        confirmButton = {
-            TextButton(onClick = { onImportText(textInput) }) {
-                Text(tr("Import qilish"))
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text(tr("Bekor qilish")) }
-        }
+        confirmButton = { TextButton(onClick = { onImportText(textInput) }) { Text(tr("Import qilish")) } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text(tr("Bekor qilish")) } }
     )
 }
 
@@ -1423,7 +1656,6 @@ private fun parseScheduleLines(
     var activePeriod = 1
 
     lines.forEachIndexed { idx, line ->
-        // CSV yoki | ajratilgan satr
         val sep = if (line.contains("|")) "|" else if (line.contains(";")) ";" else null
         if (sep != null) {
             val parts = line.split(sep).map { it.trim() }.filter { it.isNotEmpty() }
@@ -1462,14 +1694,11 @@ private fun parseScheduleLines(
             }
         }
 
-        // Rasm (OCR) yoki oddiy matn satrlari
-        val low = line.lowercase()
-        if (low.contains("dush") || low.contains("душ")) { activeDay = "Dushanba"; return@forEachIndexed }
-        if (low.contains("sesh") || low.contains("сеш")) { activeDay = "Seshanba"; return@forEachIndexed }
-        if (low.contains("chor") || low.contains("чор")) { activeDay = "Chorshanba"; return@forEachIndexed }
-        if (low.contains("pay") || low.contains("пай")) { activeDay = "Payshanba"; return@forEachIndexed }
-        if (low.contains("jum") || low.contains("жум")) { activeDay = "Juma"; return@forEachIndexed }
-        if (low.contains("shan") || low.contains("шан")) { activeDay = "Shanba"; return@forEachIndexed }
+        val foundDay = detectDayOrNull(line)
+        if (foundDay != null && line.length < 30) {
+            activeDay = foundDay
+            return@forEachIndexed
+        }
 
         line.toIntOrNull()?.let { n ->
             if (n in 1..7) {
@@ -1594,7 +1823,7 @@ private fun HorizontalScheduleMatrix(
                     PERIODS.forEach { period ->
                         val cellLessons = lessons.filter { it.day == day && it.period == period }
                         val firstLesson = cellLessons.firstOrNull()
-                        val conflict = cellLessons.any { hasConflict(it) }
+                        val conflict = cellLessons.any { hasConflict(it) } || cellLessons.size > 1
 
                         Card(
                             modifier = Modifier
@@ -1629,7 +1858,7 @@ private fun HorizontalScheduleMatrix(
                                         Text(
                                             text = if (l.room.isNotBlank()) tr(l.room) else tr("Xona yo'q"),
                                             fontSize = 11.sp,
-                                            color = Color(0xFF1D4ED8),
+                                            color = if (conflict) Color(0xFFDC2626) else Color(0xFF1D4ED8),
                                             maxLines = 1
                                         )
                                     }
