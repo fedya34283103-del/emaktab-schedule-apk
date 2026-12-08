@@ -1937,4 +1937,547 @@ private fun parseScheduleLines(
     val result = mutableListOf<ScheduleEntry>()
     val baseId = System.currentTimeMillis()
     var activeDay = fallbackDay
-    var activePeriod =
+    var activePeriod = 1
+
+    lines.forEachIndexed { idx, line ->
+        val sep = if (line.contains("|")) "|" else if (line.contains(";")) ";" else null
+        if (sep != null) {
+            val parts = line.split(sep).map { it.trim() }.filter { it.isNotEmpty() }
+            if (parts.size >= 3) {
+                val firstDigitShift = parts[0].toIntOrNull()
+                if (firstDigitShift == 1 || firstDigitShift == 2) {
+                    val sh = firstDigitShift
+                    val d = normalizeDayCanonical(parts.getOrElse(1) { fallbackDay })
+                    val per = parts.getOrElse(2) { "1" }.filter { it.isDigit() }.toIntOrNull()?.coerceIn(1, 7) ?: 1
+                    val cls = parts.getOrElse(3) { defaultClass }
+                    val sub = parts.getOrElse(4) { "" }
+                    val tch = parts.getOrElse(5) { "Ko'rsatilmagan" }
+                    val rm = parts.getOrElse(6) { "" }
+                    if (sub.isNotBlank() && !sub.equals("Fan", true)) {
+                        result.add(ScheduleEntry(baseId + idx, sh, d, per, cls, sub, tch, rm))
+                        return@forEachIndexed
+                    }
+                } else {
+                    val d = detectDayOrNull(parts[0]) ?: activeDay
+                    val per = parts[0].filter { it.isDigit() }.toIntOrNull()?.coerceIn(1, 7)
+                        ?: parts.getOrNull(1)?.filter { it.isDigit() }?.toIntOrNull()?.coerceIn(1, 7)
+                        ?: activePeriod
+                    val tm = timeRegex.find(line)
+                    if (tm != null) {
+                        val tObj = baseTimes.first { it.period == per }
+                        baseTimes[per - 1] = tObj.copy(startTime = tm.groupValues[1], endTime = tm.groupValues[2])
+                        timesChanged = true
+                    }
+                    val cleanParts = parts.filter {
+                        detectDayOrNull(it) == null && it.toIntOrNull() == null && !timeRegex.containsMatchIn(it)
+                    }
+                    val sub = cleanParts.getOrNull(0) ?: ""
+                    val tch = cleanParts.getOrNull(1) ?: "Ko'rsatilmagan"
+                    val rm = cleanParts.getOrNull(2) ?: ""
+                    if (sub.isNotBlank()) {
+                        result.add(ScheduleEntry(baseId + idx, defaultShift, d, per, defaultClass, sub, tch, rm))
+                        return@forEachIndexed
+                    }
+                }
+            }
+        }
+
+        val foundDay = detectDayOrNull(line)
+        if (foundDay != null && line.length < 30) {
+            activeDay = foundDay
+            return@forEachIndexed
+        }
+
+        line.toIntOrNull()?.let { n ->
+            if (n in 1..7) {
+                activePeriod = n
+                return@forEachIndexed
+            }
+        }
+
+        val tm = timeRegex.find(line)
+        if (tm != null) {
+            val tObj = baseTimes.first { it.period == activePeriod }
+            baseTimes[activePeriod - 1] = tObj.copy(startTime = tm.groupValues[1], endTime = tm.groupValues[2])
+            timesChanged = true
+        }
+
+        val cleaned = line.replace(timeRegex, "").trim()
+        if (cleaned.isNotEmpty()) {
+            val prev = result.lastOrNull()
+            if (prev != null && prev.day == activeDay && prev.period == activePeriod &&
+                (cleaned.contains("kabinet", true) || cleaned.contains("xona", true) || cleaned.contains("хона", true))
+            ) {
+                result[result.lastIndex] = prev.copy(room = cleaned)
+            } else if (prev != null && prev.day == activeDay && prev.period == activePeriod &&
+                prev.teacher == "Ko'rsatilmagan"
+            ) {
+                result[result.lastIndex] = prev.copy(teacher = cleaned)
+            } else {
+                result.add(
+                    ScheduleEntry(
+                        id = baseId + idx,
+                        shift = defaultShift,
+                        day = activeDay,
+                        period = activePeriod,
+                        className = defaultClass,
+                        subject = cleaned,
+                        teacher = "Ko'rsatilmagan",
+                        room = ""
+                    )
+                )
+            }
+        }
+    }
+
+    return Pair(result, if (timesChanged) baseTimes else null)
+}
+
+@Composable
+private fun EmptyInfoCard(text: String, actionLabel: String? = null, onAction: (() -> Unit)? = null) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(14.dp),
+        colors = CardDefaults.cardColors(containerColor = Color.White),
+        border = BorderStroke(1.dp, Color(0xFFCBD5E1))
+    ) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(text = text, color = Color(0xFF64748B), fontSize = 14.sp)
+            if (actionLabel != null && onAction != null) {
+                TextButton(onClick = onAction, contentPadding = PaddingValues(0.dp)) {
+                    Text(actionLabel, color = Color(0xFF15803D), fontWeight = FontWeight.Bold)
+                }
+            }
+        }
+    }
+}
+
+// 2. Бўлинадиган фанларни қўшиш/таҳрирлаш ойнаси
+@Composable
+fun EntryEditorDialog(
+    isCyrillic: Boolean,
+    initial: ScheduleEntry?,
+    defaultShift: Int,
+    defaultDay: String,
+    defaultPeriod: Int,
+    defaultClass: String,
+    classesList: List<String>,
+    shift1Times: List<PeriodTime>,
+    shift2Times: List<PeriodTime>,
+    onDismiss: () -> Unit,
+    onSave: (ScheduleEntry) -> Unit
+) {
+    fun tr(s: String) = formatScript(s, isCyrillic)
+    var shiftNum by remember(initial) { mutableIntStateOf(initial?.shift ?: defaultShift) }
+    var day by remember(initial) { mutableStateOf(initial?.day ?: defaultDay) }
+    var periodText by remember(initial) { mutableStateOf((initial?.period ?: defaultPeriod).toString()) }
+    var className by remember(initial) { mutableStateOf(initial?.className ?: defaultClass) }
+    var subject by remember(initial) { mutableStateOf(initial?.subject ?: "") }
+    var teacher by remember(initial) {
+        mutableStateOf(if (initial?.teacher == "Ko'rsatilmagan") "" else (initial?.teacher ?: ""))
+    }
+    var room by remember(initial) { mutableStateOf(initial?.room ?: "") }
+    var isSplitGroup by remember(initial) { mutableStateOf(initial?.isSplitGroup ?: false) }
+    var groupName by remember(initial) { mutableStateOf(initial?.groupName ?: "1-guruh") }
+
+    val pNum = periodText.toIntOrNull()?.coerceIn(1, 7) ?: 1
+    val pTime = if (shiftNum == 2) {
+        shift2Times.find { it.period == pNum } ?: DEFAULT_SHIFT_2_TIMES.first { it.period == pNum }
+    } else {
+        shift1Times.find { it.period == pNum } ?: DEFAULT_SHIFT_1_TIMES.first { it.period == pNum }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(tr(if (initial != null) "Darsni tahrirlash" else "Yangi dars qo'shish")) },
+        text = {
+            Column(modifier = Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(selected = shiftNum == 1, onClick = { shiftNum = 1 }, label = { Text(tr("1-smena")) })
+                    FilterChip(selected = shiftNum == 2, onClick = { shiftNum = 2 }, label = { Text(tr("2-smena")) })
+                }
+                OutlinedTextField(
+                    value = className,
+                    onValueChange = { className = it },
+                    label = { Text(tr("Sinf (masalan: 5-A)")) },
+                    supportingText = { Text(tr("Mavjud: ${classesList.take(6).joinToString(", ")}")) },
+                    singleLine = true
+                )
+                OutlinedTextField(
+                    value = day,
+                    onValueChange = { day = it },
+                    label = { Text(tr("Hafta kuni")) },
+                    singleLine = true
+                )
+                OutlinedTextField(
+                    value = periodText,
+                    onValueChange = { periodText = it.filter { ch -> ch.isDigit() } },
+                    label = { Text(tr("Dars soati (1–7)")) },
+                    supportingText = { Text(tr("Vaqti: ${pTime.startTime}–${pTime.endTime} • Tanaffus: ${pTime.breakMinutes} daq")) },
+                    singleLine = true
+                )
+                OutlinedTextField(value = subject, onValueChange = { subject = it }, label = { Text(tr("Fan nomi")) }, singleLine = true)
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.clickable { isSplitGroup = !isSplitGroup }
+                ) {
+                    Checkbox(checked = isSplitGroup, onCheckedChange = { isSplitGroup = it })
+                    Text(tr("Bo'linadigan fan (guruhlarga bo'linadi)"), fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                }
+
+                if (isSplitGroup) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf("1-guruh", "2-guruh").forEach { g ->
+                            FilterChip(
+                                selected = groupName.equals(g, true),
+                                onClick = { groupName = g },
+                                label = { Text(tr(g), fontSize = 12.sp) }
+                            )
+                        }
+                    }
+                    OutlinedTextField(
+                        value = groupName,
+                        onValueChange = { groupName = it },
+                        label = { Text(tr("Guruh nomi (masalan: 1-guruh)")) },
+                        singleLine = true
+                    )
+                }
+
+                OutlinedTextField(value = teacher, onValueChange = { teacher = it }, label = { Text(tr("O'qituvchi F.I.Sh.")) }, singleLine = true)
+                OutlinedTextField(value = room, onValueChange = { room = it }, label = { Text(tr("Sinf xonasi")) }, singleLine = true)
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = {
+                    val p = periodText.toIntOrNull()?.coerceIn(1, 7) ?: 1
+                    if (className.isNotBlank() && subject.isNotBlank()) {
+                        onSave(
+                            ScheduleEntry(
+                                id = initial?.id ?: System.currentTimeMillis(),
+                                shift = shiftNum,
+                                day = normalizeDayCanonical(day.ifBlank { "Dushanba" }),
+                                period = p,
+                                className = className.trim(),
+                                subject = subject.trim(),
+                                teacher = teacher.trim().ifEmpty { "Ko'rsatilmagan" },
+                                room = room.trim(),
+                                isSplitGroup = isSplitGroup,
+                                groupName = if (isSplitGroup) groupName.trim().ifEmpty { "1-guruh" } else ""
+                            )
+                        )
+                    }
+                }
+            ) { Text(tr("Saqlash")) }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text(tr("Bekor qilish")) } }
+    )
+}
+
+@Composable
+fun BellAndBreakDialog(
+    isCyrillic: Boolean,
+    initialShift: Int,
+    shift1Times: List<PeriodTime>,
+    shift2Times: List<PeriodTime>,
+    onDismiss: () -> Unit,
+    onSave: (List<PeriodTime>, List<PeriodTime>) -> Unit
+) {
+    fun tr(s: String) = formatScript(s, isCyrillic)
+    var editShift by remember { mutableIntStateOf(initialShift) }
+    val s1 = remember {
+        mutableStateListOf<PeriodTime>().apply {
+            PERIODS.forEach { p -> add(shift1Times.find { it.period == p } ?: DEFAULT_SHIFT_1_TIMES.first { it.period == p }) }
+        }
+    }
+    val s2 = remember {
+        mutableStateListOf<PeriodTime>().apply {
+            PERIODS.forEach { p -> add(shift2Times.find { it.period == p } ?: DEFAULT_SHIFT_2_TIMES.first { it.period == p }) }
+        }
+    }
+    val list = if (editShift == 2) s2 else s1
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(tr("Dars vaqtlari va tanaffus")) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(selected = editShift == 1, onClick = { editShift = 1 }, label = { Text(tr("1-smena")) })
+                    FilterChip(selected = editShift == 2, onClick = { editShift = 2 }, label = { Text(tr("2-smena")) })
+                }
+                Column(modifier = Modifier.heightIn(max = 340.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    list.forEachIndexed { idx, item ->
+                        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(tr("${item.period}-s:"), fontWeight = FontWeight.Bold, modifier = Modifier.width(34.dp))
+                            OutlinedTextField(value = item.startTime, onValueChange = { list[idx] = item.copy(startTime = it) }, label = { Text(tr("Bosh")) }, singleLine = true, modifier = Modifier.weight(1.2f))
+                            OutlinedTextField(value = item.endTime, onValueChange = { list[idx] = item.copy(endTime = it) }, label = { Text(tr("Tug")) }, singleLine = true, modifier = Modifier.weight(1.2f))
+                            OutlinedTextField(
+                                value = item.breakMinutes.toString(),
+                                onValueChange = { txt -> list[idx] = item.copy(breakMinutes = txt.filter { it.isDigit() }.toIntOrNull() ?: 0) },
+                                label = { Text(tr("Tan")) },
+                                singleLine = true,
+                                modifier = Modifier.weight(0.9f)
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = { onSave(s1.toList(), s2.toList()) }) { Text(tr("Saqlash")) } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text(tr("Bekor qilish")) } }
+    )
+}
+
+@Composable
+fun AutoScheduleDialog(
+    isCyrillic: Boolean,
+    existingEntries: List<ScheduleEntry>,
+    defaultShift: Int,
+    defaultClass: String,
+    onDismiss: () -> Unit,
+    onGenerate: (List<ScheduleEntry>, Int, Boolean) -> Unit
+) {
+    fun tr(s: String) = formatScript(s, isCyrillic)
+    var shiftNum by remember { mutableIntStateOf(defaultShift) }
+    var classesInput by remember { mutableStateOf(defaultClass) }
+    var maxLessonsText by remember { mutableStateOf("6") }
+    var replaceShift by remember { mutableStateOf(false) }
+    var subjectsInput by remember {
+        mutableStateOf(
+            "Matematika | Karimova M.A. | 12-xona | 4\n" +
+                "Ona tili | Rasulov J.T. | 14-xona | 3\n" +
+                "Ingliz tili | Aliyeva N.S. | 18-xona | 3\n" +
+                "Fizika | Hamidov T.D. | 21-xona | 2\n" +
+                "Tarix | Qodirov S.B. | 10-xona | 2"
+        )
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(tr("Avtomatik jadval tuzish")) },
+        text = {
+            Column(modifier = Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(selected = shiftNum == 1, onClick = { shiftNum = 1 }, label = { Text(tr("1-smena")) })
+                    FilterChip(selected = shiftNum == 2, onClick = { shiftNum = 2 }, label = { Text(tr("2-smena")) })
+                }
+                OutlinedTextField(value = classesInput, onValueChange = { classesInput = it }, label = { Text(tr("Sinflar (5-A, 5-B)")) }, singleLine = true)
+                OutlinedTextField(value = maxLessonsText, onValueChange = { maxLessonsText = it.filter { ch -> ch.isDigit() } }, label = { Text(tr("Kunlik maks. dars (1–7)")) }, singleLine = true)
+                OutlinedTextField(value = subjectsInput, onValueChange = { subjectsInput = it }, modifier = Modifier.height(145.dp), label = { Text(tr("Fan | O'qituvchi | Xona | Haftalik soat")) })
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.clickable { replaceShift = !replaceShift }) {
+                    Checkbox(checked = replaceShift, onCheckedChange = { replaceShift = it })
+                    Text(tr("$shiftNum-smenadagi eski jadvalni almashtirish"), fontSize = 13.sp)
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = {
+                    val classList = classesInput.split(",").map { it.trim() }.filter { it.isNotEmpty() }
+                    data class LoadSpec(val subj: String, val teach: String, val room: String, val hrs: Int)
+
+                    val loads = subjectsInput.lines().map { it.trim() }.filter { it.isNotEmpty() }.mapNotNull { line ->
+                        val parts = line.split("|").map { it.trim() }
+                        if (parts.size < 2) return@mapNotNull null
+                        val subj = parts[0]
+                        val teach = parts[1].ifEmpty { "Ko'rsatilmagan" }
+                        val rm = parts.getOrNull(2)?.takeIf { !it.all { ch -> ch.isDigit() } } ?: ""
+                        val hrsStr = if (parts.getOrNull(2)?.all { ch -> ch.isDigit() } == true) parts[2] else parts.getOrNull(3) ?: "2"
+                        val hrs = hrsStr.filter { it.isDigit() }.toIntOrNull()?.coerceIn(1, 14) ?: 2
+                        if (subj.isBlank()) null else LoadSpec(subj, teach, rm, hrs)
+                    }
+
+                    val maxPerDay = maxLessonsText.toIntOrNull()?.coerceIn(1, 7) ?: 6
+                    val occupied = if (replaceShift) existingEntries.filterNot { it.shift == shiftNum }.toMutableList() else existingEntries.toMutableList()
+                    val generated = mutableListOf<ScheduleEntry>()
+                    var idGen = System.currentTimeMillis()
+
+                    for (cls in classList) {
+                        for (load in loads) {
+                            var placed = 0
+                            var dayIdx = 0
+                            var guard = 0
+                            while (placed < load.hrs && guard < 220) {
+                                guard++
+                                val day = BASE_DAYS[dayIdx % BASE_DAYS.size]
+                                dayIdx++
+                                val sameDaySameSubj = occupied.any {
+                                    it.shift == shiftNum && it.day == day && it.className.equals(cls, true) && it.subject.equals(load.subj, true)
+                                }
+                                if (sameDaySameSubj && guard < 60) continue
+
+                                for (period in 1..maxPerDay) {
+                                    val clsBusy = occupied.any { it.shift == shiftNum && it.day == day && it.period == period && it.className.equals(cls, true) }
+                                    val teachBusy = load.teach != "Ko'rsatilmagan" && occupied.any { it.shift == shiftNum && it.day == day && it.period == period && it.teacher.equals(load.teach, true) }
+                                    if (!clsBusy && !teachBusy) {
+                                        val entry = ScheduleEntry(idGen++, shiftNum, day, period, cls, load.subj, load.teach, load.room)
+                                        occupied.add(entry)
+                                        generated.add(entry)
+                                        placed++
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    onGenerate(generated, shiftNum, replaceShift)
+                }
+            ) { Text(tr("Tuzish")) }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text(tr("Bekor qilish")) } }
+    )
+}
+
+@Composable
+fun BackupAndDbDialog(
+    isCyrillic: Boolean,
+    entriesJson: String,
+    onDismiss: () -> Unit,
+    onRestore: (String) -> Unit
+) {
+    fun tr(s: String) = formatScript(s, isCyrillic)
+    var jsonText by remember(entriesJson) { mutableStateOf(entriesJson) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(tr("Zaxiralash va baza (JSON)")) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(tr("Ma'lumotlar qurilmada saqlanadi. Nusxalang yoki tiklang:"), fontSize = 12.sp, color = Color(0xFF475569))
+                OutlinedTextField(value = jsonText, onValueChange = { jsonText = it }, modifier = Modifier.height(170.dp), label = { Text("JSON") })
+            }
+        },
+        confirmButton = { TextButton(onClick = { onRestore(jsonText) }) { Text(tr("Tiklash")) } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text(tr("Yopish")) } }
+    )
+}
+
+@Composable
+fun AdminPinDialog(
+    isCyrillic: Boolean,
+    isUnlocked: Boolean,
+    currentPin: String,
+    onDismiss: () -> Unit,
+    onUnlock: (String) -> Unit,
+    onChangePin: (String) -> Unit,
+    onLock: () -> Unit,
+    onClearAll: () -> Unit
+) {
+    fun tr(s: String) = formatScript(s, isCyrillic)
+    var pinInput by remember { mutableStateOf("") }
+    var newPinInput by remember { mutableStateOf(currentPin) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(tr("Administrator boshqaruvi")) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (!isUnlocked) {
+                    Text(tr("PIN-kod kiriting (standart: $currentPin)."), fontSize = 13.sp)
+                    OutlinedTextField(value = pinInput, onValueChange = { pinInput = it.filter { ch -> ch.isDigit() } }, label = { Text(tr("PIN-kod")) }, singleLine = true)
+                } else {
+                    Text(tr("Admin rejimi ochiq."), fontWeight = FontWeight.SemiBold, color = Color(0xFF15803D))
+                    OutlinedTextField(value = newPinInput, onValueChange = { newPinInput = it.filter { ch -> ch.isDigit() } }, label = { Text(tr("Yangi PIN-kod")) }, singleLine = true)
+                    TextButton(onClick = { onChangePin(newPinInput) }) { Text(tr("PIN-kodni yangilash")) }
+                    TextButton(onClick = onClearAll) { Text(tr("Barcha jadvallarni tozalash"), color = Color(0xFFDC2626)) }
+                }
+            }
+        },
+        confirmButton = {
+            if (!isUnlocked) TextButton(onClick = { onUnlock(pinInput) }) { Text(tr("Kirish")) }
+            else TextButton(onClick = onLock) { Text(tr("Qulflash")) }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text(tr("Bekor qilish")) } }
+    )
+}
+
+private fun loadClasses(raw: String?): List<String> {
+    if (raw.isNullOrBlank()) return DEFAULT_CLASSES
+    return try {
+        val arr = JSONArray(raw)
+        val loaded = (0 until arr.length()).map { arr.getString(it).trim() }.filter { it.isNotEmpty() }
+        if (loaded.isEmpty()) DEFAULT_CLASSES else loaded
+    } catch (_: Exception) {
+        DEFAULT_CLASSES
+    }
+}
+
+private fun encodeEntries(list: List<ScheduleEntry>): String {
+    val arr = JSONArray()
+    list.forEach { item ->
+        arr.put(
+            JSONObject().apply {
+                put("id", item.id)
+                put("shift", item.shift)
+                put("day", item.day)
+                put("period", item.period)
+                put("className", item.className)
+                put("subject", item.subject)
+                put("teacher", item.teacher)
+                put("room", item.room)
+                put("isSplitGroup", item.isSplitGroup)
+                put("groupName", item.groupName)
+            }
+        )
+    }
+    return arr.toString()
+}
+
+private fun loadEntries(raw: String?): List<ScheduleEntry> {
+    if (raw.isNullOrBlank()) return emptyList()
+    return try {
+        val arr = JSONArray(raw)
+        (0 until arr.length()).map { i ->
+            val obj = arr.getJSONObject(i)
+            ScheduleEntry(
+                id = obj.optLong("id", System.currentTimeMillis() + i),
+                shift = obj.optInt("shift", 1).coerceIn(1, 2),
+                day = normalizeDayCanonical(obj.optString("day", "Dushanba")),
+                period = obj.optInt("period", 1).coerceIn(1, 7),
+                className = obj.optString("className", ""),
+                subject = obj.optString("subject", ""),
+                teacher = obj.optString("teacher", ""),
+                room = obj.optString("room", ""),
+                isSplitGroup = obj.optBoolean("isSplitGroup", false),
+                groupName = obj.optString("groupName", "")
+            )
+        }
+    } catch (_: Exception) {
+        emptyList()
+    }
+}
+
+private fun encodePeriodTimes(list: List<PeriodTime>): String {
+    val arr = JSONArray()
+    list.forEach { item ->
+        arr.put(
+            JSONObject().apply {
+                put("period", item.period)
+                put("startTime", item.startTime)
+                put("endTime", item.endTime)
+                put("breakMinutes", item.breakMinutes)
+            }
+        )
+    }
+    return arr.toString()
+}
+
+private fun loadPeriodTimes(raw: String?, defaults: List<PeriodTime>): List<PeriodTime> {
+    if (raw.isNullOrBlank()) return defaults
+    return try {
+        val arr = JSONArray(raw)
+        val loaded = (0 until arr.length()).map { i ->
+            val obj = arr.getJSONObject(i)
+            PeriodTime(
+                period = obj.optInt("period", i + 1).coerceIn(1, 7),
+                startTime = obj.optString("startTime", defaults[i % 7].startTime),
+                endTime = obj.optString("endTime", defaults[i % 7].endTime),
+                breakMinutes = obj.optInt("breakMinutes", defaults[i % 7].breakMinutes)
+            )
+        }
+        if (loaded.size == 7) loaded else defaults
+    } catch (_: Exception) {
+        defaults
+    }
+}
